@@ -1,0 +1,21 @@
+# Made on your own machine by scripts/prepare.sh
+Shared/Secret.swift
+Config/Local.xcconfig
+scripts/local.env
+Bridge/lib/
+Bridge/target/
+
+# Never publish: keys, profiles and Apple's developer image
+pairing*.plist
+*.mobileprovision
+*.dmg
+*.trustcache
+
+# Build output and editor files
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+.ruff_cache/
+.DS_Store
+._*

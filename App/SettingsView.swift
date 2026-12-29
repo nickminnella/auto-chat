@@ -1,0 +1,127 @@
+import Core
+import SwiftUI
+import UIKit
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var tunnel: Bool?
+    @State private var armResult: String?
+
+    var body: some View {
+        @Bindable var model = model
+        // Each field stays tied to the provider it was drawn for.
+        let provider = model.provider
+        let key = Binding(get: { model.key(for: provider) }, set: { model.setKey($0, for: provider) })
+        let chosen = Binding(get: { model.model(for: provider) }, set: { model.setModel($0, for: provider) })
+        NavigationStack {
+            Form {
+                Section("Provider") {
+                    Picker("Provider", selection: $model.provider) {
+                        ForEach(Provider.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                Section {
+                    // No password content type: iOS would offer to sync the key through iCloud.
+                    SecureField(provider.keyPlaceholder, text: key)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        // A new field per provider, so text can't carry from one key to another.
+                        .id(model.provider)
+                } header: {
+                    Text("\(model.provider.title) API key")
+                } footer: {
+                    Text("From \(model.provider.keySite). Kept in this iPhone's Keychain. What is on screen while a task runs is sent to \(model.provider.recipient).")
+                }
+
+                Section {
+                    Picker("Model", selection: chosen) {
+                        ForEach(model.provider.models) { Text("\($0.title) · \($0.blurb)").tag($0.id) }
+                        if !model.provider.models.contains(where: { $0.id == model.model }) {
+                            Text("Other").tag(model.model)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                    if model.provider == .openrouter {
+                        TextField("Model ID, such as vendor/model", text: chosen)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .id(provider)
+                    }
+                    Toggle("Think harder (slower)", isOn: $model.thinkHarder)
+                } header: {
+                    Text("Model")
+                } footer: {
+                    if model.provider == .openrouter {
+                        Text("The model must accept images and use tools. Hosts that train on your data are not used.")
+                    }
+                }
+
+                Section {
+                    Toggle("Speak replies", isOn: $model.speak)
+                    Toggle("Ask before sending", isOn: $model.askBeforeSending)
+                } footer: {
+                    Text("Paying and deleting always ask. With this off, messages, posts, searches and web links go without asking, so a web page could trick auto-chat into sending out what is on screen. Replies use the voice from Settings ▸ Accessibility.")
+                }
+
+                Section {
+                    row("Engine", model.engine == .offline ? "Off" : "Running", ok: model.engine != .offline)
+                    if model.engine == .offline {
+                        Button("Start engine") { dismiss(); Task { await model.startEngine() } }
+                    } else {
+                        Button("Stop engine", role: .destructive) { Task { await model.quitEngine() } }
+                    }
+                } header: {
+                    Text("Engine")
+                }
+
+                Section {
+                    row("Pairing file", Rearm.hasPairing ? "Added" : "Missing", ok: Rearm.hasPairing)
+                    row("Developer image", Rearm.hasImage ? "Added" : "Missing", ok: Rearm.hasImage)
+                    row("LocalDevVPN", tunnel == nil ? "Checking" : tunnel! ? "Connected" : "Not connected", ok: tunnel == true)
+                    if tunnel == false {
+                        Button("Connect LocalDevVPN") { connectVPN() }
+                    }
+                    Button(model.rearming ? "Re-arming…" : "Re-arm now") {
+                        Task { armResult = await model.rearm() ?? "Armed. The engine can start." }
+                    }
+                    .disabled(model.rearming || !Rearm.isSetUp)
+                    if let armResult { Text(armResult).font(.footnote).foregroundStyle(.secondary) }
+                } header: {
+                    Text("After a restart")
+                } footer: {
+                    Text("A restart removes Apple's developer image. Connect LocalDevVPN, then tap Start. No Mac needed.")
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task {
+                while !Task.isCancelled {
+                    tunnel = await Rearm.tunnelIsUp()
+                    try? await Task.sleep(for: .seconds(3))
+                }
+            }
+        }
+    }
+
+    private func row(_ title: String, _ value: String, ok: Bool) -> some View {
+        LabeledContent(title) {
+            Label(value, systemImage: ok ? "checkmark.circle.fill" : "circle.dashed")
+                .foregroundStyle(ok ? .green : .secondary)
+        }
+    }
+
+    /// Opens LocalDevVPN, which connects and comes back; the App Store if it isn't installed.
+    private func connectVPN() {
+        UIApplication.shared.open(URL(string: "localdevvpn://enable?scheme=autochat")!) { opened in
+            if !opened {
+                UIApplication.shared.open(URL(string: "https://apps.apple.com/app/localdevvpn/id6755608044")!)
+            }
+        }
+    }
+}

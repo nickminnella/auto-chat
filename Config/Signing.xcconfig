@@ -1,0 +1,6 @@
+// Your Apple team and bundle id prefix go in Local.xcconfig, which is kept out
+// of git. scripts/prepare.sh writes it on first use.
+DEVELOPMENT_TEAM =
+BUNDLE_PREFIX = dev.autochat.example
+APP_ID = autochat
+#include? "Local.xcconfig"
