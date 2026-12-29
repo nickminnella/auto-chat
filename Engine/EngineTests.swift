@@ -77,11 +77,18 @@ final class AutoEngine: XCTestCase, UNUserNotificationCenterDelegate, AgentSink 
 
     func streaming(_ partial: String) { store.setPartial(partial) }
 
-    func ask(_ question: String) -> Bool {
-        store.ask(question)
-        emit(.note, "Waiting for your OK: \(question)")
-        notify(title: "Allow this?", body: question, category: "ASK", id: "ask", question: store.questionID)
-        let deadline = Date().addingTimeInterval(120)
+    func ask(_ question: String) -> Bool { hold(question, pause: false) }
+
+    func pause(_ reason: String) -> Bool { hold(reason, pause: true) }
+
+    /// Puts the question in the chat and in a banner, and waits for the answer.
+    private func hold(_ question: String, pause: Bool) -> Bool {
+        store.ask(question, pause: pause)
+        emit(.note, (pause ? "Paused. " : "Waiting for your OK: ") + question)
+        notify(title: pause ? "auto-chat paused" : "Allow this?", body: question,
+               category: pause ? "PAUSE" : "ASK", id: "ask", question: store.questionID)
+        // Someone who has taken their phone back may be a while.
+        let deadline = Date().addingTimeInterval(pause ? 1800 : 120)
         var answer: Bool?
         while answer == nil, Date() < deadline, !store.cancelled {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
@@ -89,7 +96,8 @@ final class AutoEngine: XCTestCase, UNUserNotificationCenterDelegate, AgentSink 
         }
         store.clearQuestion()
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["ask"])
-        emit(.note, answer == true ? "Allowed." : "Not allowed.")
+        if !pause { emit(.note, answer == true ? "Allowed." : "Not allowed.") }
+        if pause, answer == true { emit(.note, "Carrying on.") }
         // Let the banner leave before touching the screen again.
         driver.wait(seconds: 0.6)
         return answer == true
@@ -102,9 +110,16 @@ final class AutoEngine: XCTestCase, UNUserNotificationCenterDelegate, AgentSink 
         center.delegate = self
         let allow = UNNotificationAction(identifier: "ALLOW", title: "Allow", options: [.authenticationRequired])
         let deny = UNNotificationAction(identifier: "DENY", title: "Don't", options: [.destructive])
-        center.setNotificationCategories([UNNotificationCategory(identifier: "ASK", actions: [allow, deny],
-                                                                 intentIdentifiers: [])])
+        let resume = UNNotificationAction(identifier: "ALLOW", title: "Resume", options: [.authenticationRequired])
+        let stop = UNNotificationAction(identifier: "DENY", title: "Stop", options: [.destructive])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: "ASK", actions: [allow, deny], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "PAUSE", actions: [resume, stop], intentIdentifiers: []),
+        ])
+        // A simulator is watched from Terminal, and nobody is there to answer the prompt.
+        #if !targetEnvironment(simulator)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        #endif
     }
 
     private func notify(title: String, body: String, category: String = "", id: String = "reply", question: Int = 0) {
@@ -212,7 +227,7 @@ final class Store {
         }
     }
     func setPartial(_ text: String) { locked { partial = text } }
-    func ask(_ text: String) { locked { approval.ask(text) } }
+    func ask(_ text: String, pause: Bool) { locked { approval.ask(text, pause: pause) } }
     func reply(_ allow: Bool, to question: Int) { locked { approval.reply(allow, to: question) } }
     func clearQuestion() { locked { approval.clear() } }
 
@@ -221,7 +236,7 @@ final class Store {
             let from = seen == boot ? after : 0
             return EngineStatus(boot: boot, state: approval.question != nil ? .asking : busy ? .running : .idle,
                                 events: events.filter { $0.id > from }, partial: partial,
-                                question: approval.question, questionID: approval.id)
+                                question: approval.question, questionID: approval.id, paused: approval.isPause)
         }
     }
 }

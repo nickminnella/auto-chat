@@ -6,6 +6,7 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var dictation = Dictation()
     @State private var showSettings = false
+    @State private var showChats = false
     @FocusState private var typing: Bool
 
     private static let ideas = [
@@ -16,6 +17,32 @@ struct ChatView: View {
     ]
 
     var body: some View {
+        ZStack(alignment: .leading) {
+            conversation
+                // A swipe from the left edge brings the chats out.
+                .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { drag in
+                    if drag.startLocation.x < 30, drag.translation.width > 70 { openChats() }
+                })
+                .accessibilityHidden(showChats)
+            if showChats {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { showChats = false }
+                    .gesture(DragGesture().onEnded { if $0.translation.width < -50 { showChats = false } })
+                    .transition(.opacity)
+                Sidebar { showChats = false }
+                    .frame(width: 300)
+                    .transition(.move(edge: .leading))
+            }
+        }
+        .animation(.snappy(duration: 0.25), value: showChats)
+    }
+
+    private func openChats() {
+        typing = false
+        showChats = true
+    }
+
+    private var conversation: some View {
         NavigationStack {
             ScrollViewReader { scroller in
                 ScrollView {
@@ -30,6 +57,7 @@ struct ChatView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: model.lines.count) { withAnimation { scroller.scrollTo("end") } }
+                .onChange(of: model.chats.currentID) { scroller.scrollTo("end") }
                 .onChange(of: model.partial) { scroller.scrollTo("end") }
                 .onAppear { scroller.scrollTo("end") }
             }
@@ -38,19 +66,23 @@ struct ChatView: View {
             .navigationTitle("auto-chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { EnginePill() }
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button("Chats", systemImage: "sidebar.left") { openChats() }
+                    EnginePill()
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if !model.lines.isEmpty {
-                        Button("New chat", systemImage: "square.and.pencil") { model.clearChat() }
+                        Button("New chat", systemImage: "square.and.pencil") { model.newChat() }
                             .disabled(model.isWorking)
                     }
                     Button("Settings", systemImage: "gearshape") { showSettings = true }
                 }
             }
             .sheet(isPresented: $showSettings) { SettingsView() }
-            .alert("Allow this?", isPresented: .constant(model.question != nil), presenting: model.question) { asked in
-                Button("Don't", role: .cancel) { Task { await model.answer(false, to: asked) } }
-                Button("Allow") { Task { await model.answer(true, to: asked) } }
+            .alert(model.question?.paused == true ? "Paused" : "Allow this?",
+                   isPresented: .constant(model.question != nil), presenting: model.question) { asked in
+                Button(asked.paused ? "Stop" : "Don't", role: .cancel) { Task { await model.answer(false, to: asked) } }
+                Button(asked.paused ? "Resume" : "Allow") { Task { await model.answer(true, to: asked) } }
             } message: { Text($0.text) }
         }
     }
@@ -85,7 +117,7 @@ struct ChatView: View {
     private var working: some View {
         HStack(spacing: 8) {
             ProgressView()
-            Text(model.engine == .asking ? "Waiting for your OK" : "Working…")
+            Text(model.engine != .asking ? "Working…" : model.question?.paused == true ? "Paused" : "Waiting for your OK")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding(.top, 4)
@@ -191,6 +223,9 @@ private struct LineView: View {
         if text.hasPrefix("Type") { return "keyboard" }
         if text.hasPrefix("Open") { return "arrow.up.forward.app" }
         if text.hasPrefix("Scroll") { return "arrow.up.and.down" }
+        if text.hasPrefix("Drag") || text.hasPrefix("Draw") { return "hand.draw" }
+        if text.hasPrefix("Clear") { return "delete.left" }
+        if text.hasPrefix("Paste") { return "doc.on.clipboard" }
         if text.hasPrefix("Look") { return "eye" }
         if text.hasPrefix("Back") { return "arrow.uturn.backward" }
         if text.hasPrefix("Go to") { return "house" }

@@ -3,21 +3,16 @@ import Observation
 import SwiftUI
 import UIKit
 
-struct Line: Codable, Identifiable, Equatable {
-    var id: String
-    var kind: AgentEvent.Kind
-    var text: String
-}
-
 @MainActor @Observable
 final class AppModel {
     static let shared = AppModel()
 
-    struct Asked: Equatable { var id: Int; var text: String }
+    struct Asked: Equatable { var id: Int; var text: String; var paused: Bool }
     enum Engine: Equatable { case offline, starting, ready, busy, asking }
 
     private(set) var engine: Engine = .offline
-    private(set) var lines: [Line] = []
+    private(set) var chats = Chats()
+    var lines: [Line] { chats.current.lines }
     private(set) var partial = ""
     private(set) var question: Asked?
     /// Something the person needs to do, shown above the input bar.
@@ -57,8 +52,7 @@ final class AppModel {
     private var poller: Task<Void, Never>?
     private var boot = ""
     private var lastEvent = 0
-    /// Where this chat starts, for the context sent with each new task.
-    private var transcript: URL { Rearm.documents.appendingPathComponent("chat.json") }
+    private var transcript: URL { Rearm.documents.appendingPathComponent("chats.json") }
 
     init() {
         provider = defaults.string(forKey: "provider").flatMap(Provider.init) ?? .anthropic
@@ -70,7 +64,27 @@ final class AppModel {
         askBeforeSending = defaults.object(forKey: "confirmRisky") as? Bool ?? true
         boot = defaults.string(forKey: "boot") ?? ""
         lastEvent = defaults.integer(forKey: "lastEvent")
-        lines = (try? JSONDecoder().decode([Line].self, from: Data(contentsOf: transcript))) ?? []
+        load()
+    }
+
+    private func load() {
+        if let data = try? Data(contentsOf: transcript) {
+            if let saved = try? JSONDecoder().decode(Chats.self, from: data) {
+                chats = saved
+            } else {
+                // Set aside rather than written over by the next save.
+                let aside = Rearm.documents.appendingPathComponent("chats.damaged.json")
+                try? FileManager.default.removeItem(at: aside)
+                try? FileManager.default.moveItem(at: transcript, to: aside)
+            }
+            return
+        }
+        // The single chat of earlier versions becomes the first one.
+        let old = Rearm.documents.appendingPathComponent("chat.json")
+        guard let lines = try? JSONDecoder().decode([Line].self, from: Data(contentsOf: old)) else { return }
+        chats = Chats(lines: lines)
+        // Kept until the new file is written, then removed so that deleting a chat really does.
+        if save() { try? FileManager.default.removeItem(at: old) }
     }
 
     var isWorking: Bool { engine == .busy || engine == .asking }
@@ -99,14 +113,15 @@ final class AppModel {
         if status.boot != boot { boot = status.boot; lastEvent = 0; defaults.set(boot, forKey: "boot") }
         let new = status.events.filter { $0.id > lastEvent }
         if let last = new.last {
-            lines += new.map { Line(id: "\(boot)-\($0.id)", kind: $0.kind, text: $0.text) }
-            if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+            for event in new {
+                chats.add(Line(id: "\(boot)-\(event.id)", kind: event.kind, text: event.text), run: event.run)
+            }
             lastEvent = last.id
             defaults.set(lastEvent, forKey: "lastEvent")
             save()
         }
         partial = status.partial
-        question = status.question.map { Asked(id: status.questionID, text: $0) }
+        question = status.question.map { Asked(id: status.questionID, text: $0, paused: status.paused) }
         switch status.state {
         case .idle: engine = .ready
         case .running: engine = .busy
@@ -188,12 +203,23 @@ final class AppModel {
         await client.approve(Verdict(question: asked.id, allow: allow))
     }
 
-    func clearChat() {
-        lines = []
+    func newChat() {
+        chats.startNew()
         save()
     }
 
-    private func save() {
-        try? JSONEncoder().encode(lines).write(to: transcript, options: .atomic)
+    func openChat(_ id: String) {
+        chats.open(id)
+        save()
+    }
+
+    func deleteChat(_ id: String) {
+        chats.delete(id)
+        save()
+    }
+
+    @discardableResult
+    private func save() -> Bool {
+        (try? JSONEncoder().encode(chats).write(to: transcript, options: .atomic)) != nil
     }
 }

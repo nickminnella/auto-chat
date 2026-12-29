@@ -67,9 +67,12 @@ public struct EngineStatus: Codable, Equatable {
     /// Set while the engine waits for Allow or Don't.
     public var question: String?
     public var questionID: Int
-    public init(boot: String, state: State, events: [AgentEvent], partial: String, question: String?, questionID: Int) {
+    /// The question is Resume or Stop, not Allow or Don't.
+    public var paused: Bool
+    public init(boot: String, state: State, events: [AgentEvent], partial: String, question: String?, questionID: Int,
+                paused: Bool = false) {
         self.boot = boot; self.state = state; self.events = events; self.partial = partial
-        self.question = question; self.questionID = questionID
+        self.question = question; self.questionID = questionID; self.paused = paused
     }
 }
 

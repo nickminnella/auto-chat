@@ -9,14 +9,23 @@ public protocol PhoneDriver {
     /// Bundle id of the app in front right now, which need not be the one last
     /// read. Nil if it cannot be told.
     var frontApp: String? { get }
-    /// Puts back the app that was on screen when it was last read.
-    func resume()
+    /// Brings that app back to the front. Nil leaves things as they are.
+    func resume(_ app: String?)
     func screen(withImage: Bool) -> ScreenState
     /// Returns a short description of what happened; throws if the app would not open.
     func openApp(_ name: String) throws -> String
     func tap(x: Int, y: Int, long: Bool)
     func type(_ text: String, submit: Bool) throws
     func scroll(_ direction: ScrollDirection)
+    /// Presses at the first point and moves through the rest, one stroke per leg.
+    /// `hold` waits before moving, to pick something up.
+    func drag(_ points: [(x: Int, y: Int)], hold: Bool)
+    /// What the field with the keyboard holds, if one has it.
+    func focusedText() -> String?
+    /// Empties the field that has the keyboard.
+    func clearText() throws
+    /// Puts the clipboard into the field that has the keyboard.
+    func paste() throws
     func openURL(_ url: URL) throws
     func pressHome()
     func returnToChat()
@@ -30,6 +39,8 @@ public protocol AgentSink: AnyObject {
     func streaming(_ partial: String)
     /// Blocks until the person answers.
     func ask(_ question: String) -> Bool
+    /// Blocks while the person has the phone. False means stop the task.
+    func pause(_ reason: String) -> Bool
 }
 
 /// One task, from the request to the spoken answer.
@@ -40,6 +51,14 @@ public final class Agent {
     private let driver: PhoneDriver
     private unowned let sink: AgentSink
     private var last: ScreenState?
+    /// The app in front when the screen was last dealt with. Another one there
+    /// now means the person has picked up the phone.
+    private var lookedAt: String?
+    /// The app that was in front when the task arrived: the chat, or wherever
+    /// the person was when they used a shortcut or Siri.
+    private var startedIn: String?
+    /// The phone has been given back to them; nothing more is done on it.
+    private var handedBack = false
     /// What the person asked for, in their own words.
     private var task = ""
 
@@ -51,6 +70,9 @@ public final class Agent {
     @discardableResult
     public func run(_ request: RunRequest) throws -> String {
         task = request.task
+        lookedAt = driver.frontApp
+        startedIn = lookedAt
+        handedBack = false
         var messages: [[String: Any]] = [["role": "user", "content": Self.opening(request)]]
         var reply = ""
         for _ in 0..<Self.maxSteps {
@@ -84,7 +106,7 @@ public final class Agent {
             for (number, call) in calls.enumerated() {
                 if sink.isCancelled { throw CancellationError() }
                 // A second call was chosen from a screen the first one has already changed.
-                results.append(number == 0 ? perform(call, askBeforeSending: request.askBeforeSending) : [
+                results.append(number == 0 ? try perform(call, askBeforeSending: request.askBeforeSending) : [
                     "type": "tool_result", "tool_use_id": call["id"] as? String ?? "", "is_error": true,
                     "content": "One action at a time. Look at the new screen, then call again."])
             }
@@ -97,21 +119,39 @@ public final class Agent {
 
     private struct ToolError: Error { var message: String }
 
-    private func perform(_ call: [String: Any], askBeforeSending: Bool) -> [String: Any] {
+    private func perform(_ call: [String: Any], askBeforeSending: Bool) throws -> [String: Any] {
         let id = call["id"] as? String ?? ""
         let name = call["name"] as? String ?? ""
         let input = call["input"] as? [String: Any] ?? [:]
         do {
-            let (summary, wantImage) = try act(name, input, askBeforeSending: askBeforeSending)
+            var summary = "Paused while the person used the phone, so nothing was done. The screen now:"
+            var wantImage = false
             var content: [[String: Any]] = []
+            // Only these can put another app in front; a change after anything else is the person's doing.
+            let submits = input["submit"] as? Bool == true || (input["text"] as? String)?.contains(where: \.isNewline) == true
+            var mayLeave = ["open_app", "tap", "open_url", "press_home"].contains(name) || name == "type_text" && submits
+            if handedBack {
+                throw ToolError(message: "The phone is back with the user. Do nothing more on it; give your reply.")
+            }
+            // The chat is not pulled over whatever the person is doing, and what they are doing stays unread.
+            if name == "return_to_chat", driver.frontApp != lookedAt {
+                summary = "The chat was left where it is. Give your reply now."
+            } else if try stepAside() {
+                mayLeave = false
+            } else {
+                // Nothing is touched or read under the person's hands.
+                (summary, wantImage) = try act(name, input, askBeforeSending: askBeforeSending)
+                if name == "return_to_chat" { lookedAt = driver.frontApp }
+                if !mayLeave, ["type_text", "scroll", "wait", "drag", "clear_text", "paste"].contains(name) { try stepAside() }
+            }
             if name == "return_to_chat" {
                 // Nothing on the screen left behind may be tapped any more.
                 last = nil
                 content.append(["type": "text", "text": summary])
             } else {
-                var state = driver.screen(withImage: wantImage)
+                var state = try read(withImage: wantImage, arriving: mayLeave)
                 // A screen with almost nothing readable is usually drawn by hand: send the picture too.
-                if state.image == nil, state.elements.count < 4 { state = driver.screen(withImage: true) }
+                if state.image == nil, state.elements.count < 4 { state = try read(withImage: true, arriving: mayLeave) }
                 last = state
                 content.append(["type": "text", "text": summary + "\n\n" + state.text])
                 if let image = state.image {
@@ -120,6 +160,8 @@ public final class Agent {
                 }
             }
             return ["type": "tool_result", "tool_use_id": id, "content": content]
+        } catch let stopped as CancellationError {
+            throw stopped
         } catch {
             let message = (error as? ToolError)?.message ?? error.localizedDescription
             sink.emit(.action, "Couldn't: \(message)")
@@ -136,26 +178,21 @@ public final class Agent {
         switch name {
         case "open_app":
             let app = try string("name")
+            // Read the way the driver will read it: “auto-chat app” and “auto” mean this app too.
+            let chat = ["auto-chat": driver.ownApp, "autochat": driver.ownApp]
+            if startedIn != driver.ownApp, AppCatalog.resolve(app, installed: chat) == driver.ownApp {
+                throw ToolError(message: "The user asked from elsewhere; do not bring auto-chat forward. Just reply.")
+            }
             sink.emit(.action, "Open \(app)")
             return (try driver.openApp(app), false)
         case "look":
             sink.emit(.action, "Look at the screen")
             return ("Current screen:", input["screenshot"] as? Bool ?? false)
         case "tap":
-            let long = input["long_press"] as? Bool ?? false
-            let target = try target(input)
-            let label = target.element.map { $0.label.isEmpty ? $0.value : $0.label } ?? ""
-            let what = label.isEmpty ? "\(target.x),\(target.y)" : "“\(ScreenState.clip(label))”"
-            try keepOffOwnApp()
-            // Keys are not in the element list, so a tap there could type or send anything unchecked.
-            if let top = last?.keyboardTop, target.y >= top {
-                throw ToolError(message: "That is on the keyboard. Use type_text; set submit to press Return.")
+            if let list = input["elements"] as? [Int], !list.isEmpty {
+                return try tapInTurn(list, askBeforeSending: askBeforeSending)
             }
-            if Safety.tapNeedsYes(label: label, screen: last, app: driver.frontApp, askBeforeSending: askBeforeSending) {
-                try permit("Tap \(what) in \(appName)?")
-            }
-            sink.emit(.action, "\(long ? "Hold" : "Tap") \(what)")
-            driver.tap(x: target.x, y: target.y, long: long)
+            try tap(try target(input), long: input["long_press"] as? Bool ?? false, askBeforeSending: askBeforeSending)
             return ("Tapped.", false)
         case "type_text":
             let text = try string("text")
@@ -181,11 +218,55 @@ public final class Agent {
             guard let direction = ScrollDirection(rawValue: try string("direction")) else {
                 throw ToolError(message: "direction must be up, down, left or right.")
             }
-            // A sideways drag can flip a switch.
+            // A sideways drag can flip a switch, or swipe a row away.
             try keepOffOwnApp()
+            if direction == .left || direction == .right {
+                if last == nil { last = driver.screen(withImage: false) }
+                if let state = last {
+                    let y = state.height / 2, near = state.width * 15 / 100, far = state.width * 85 / 100
+                    let swipe = direction == .left ? [(x: far, y: y), (x: near, y: y)] : [(x: near, y: y), (x: far, y: y)]
+                    if let what = Safety.dragRisk(swipe, screen: state, app: driver.frontApp,
+                                                  askBeforeSending: askBeforeSending) {
+                        try permit("Swipe \(direction.rawValue) on “\(ScreenState.clip(what))” in \(appName)?")
+                    }
+                }
+            }
             sink.emit(.action, "Scroll \(direction.rawValue)")
             driver.scroll(direction)
             return ("Scrolled \(direction.rawValue).", false)
+        case "drag":
+            try keepOffOwnApp()
+            if last == nil { last = driver.screen(withImage: false) }
+            let points = try dragPoints(input)
+            let hold = input["hold"] as? Bool ?? false
+            if let state = last,
+               let what = Safety.dragRisk(points, screen: state, app: driver.frontApp,
+                                          askBeforeSending: askBeforeSending) {
+                try permit("Drag “\(ScreenState.clip(what))” in \(appName)? It may delete, send or buy.")
+            }
+            sink.emit(.action, points.count > 2 ? "Draw" : "Drag")
+            driver.drag(points, hold: hold)
+            return ("Dragged.", false)
+        case "clear_text":
+            try keepOffOwnApp()
+            // Emptying a search box is nothing; emptying a note or a draft is deleting.
+            if let text = driver.focusedText(), text.count > 60 || text.contains(where: \.isNewline) {
+                try permit("Delete “\(ScreenState.clip(text))” in \(appName)?")
+            }
+            sink.emit(.action, "Clear the text field")
+            try driver.clearText()
+            return ("Cleared.", false)
+        case "paste":
+            try keepOffOwnApp()
+            if last == nil { last = driver.screen(withImage: false) }
+            // Nobody here knows what is on the clipboard, and a browser sends what lands in it.
+            if askBeforeSending, Safety.isBrowser(driver.frontApp),
+               !Safety.said("paste", in: task), !Safety.said("clipboard", in: task) {
+                try permit("Paste the clipboard in \(appName)?")
+            }
+            sink.emit(.action, "Paste")
+            try driver.paste()
+            return ("Pasted.", false)
         case "open_url":
             guard let url = URL(string: try string("url")), url.scheme != nil else {
                 throw ToolError(message: "That is not a URL.")
@@ -195,7 +276,8 @@ public final class Agent {
             // Other kinds of link can make an app do anything, so those always ask.
             let web = ["http", "https", "maps"].contains(url.scheme!.lowercased())
             if askBeforeSending || !web, !Safety.asked(url, in: task) {
-                try permit("Open \(url.absoluteString)?")
+                // A link may be opened while the chat is in front.
+                try permit("Open \(url.absoluteString)?", touching: false)
             }
             sink.emit(.action, "Open \(url.host ?? url.absoluteString)")
             try driver.openURL(url)
@@ -210,12 +292,127 @@ public final class Agent {
             driver.wait(seconds: seconds)
             return ("Waited.", false)
         case "return_to_chat":
-            sink.emit(.action, "Back to auto-chat")
-            driver.returnToChat()
-            return ("The auto-chat chat is in front. Give your reply now.", false)
+            if startedIn == driver.ownApp {
+                sink.emit(.action, "Back to auto-chat")
+                driver.returnToChat()
+                return ("The auto-chat chat is in front. Give your reply now.", false)
+            }
+            // Asked from another app: they are taken back there, not into the chat.
+            sink.emit(.action, "Back to where you were")
+            driver.resume(startedIn)
+            handedBack = true
+            return ("The phone is back where the user was. Give your reply now; they see it as a notification.", false)
         default:
             throw ToolError(message: "Unknown tool \(name).")
         }
+    }
+
+    /// Waits while another app is in front. True if it had to.
+    @discardableResult
+    private func stepAside() throws -> Bool {
+        var paused = false
+        while driver.frontApp != lookedAt {
+            if !sink.pause("Another app came to the front. Resume to carry on.") { throw CancellationError() }
+            paused = true
+            driver.resume(lookedAt)
+            // An app that cannot be named cannot be brought back: carry on where the person left things.
+            if lookedAt == nil { lookedAt = driver.frontApp }
+        }
+        return paused
+    }
+
+    /// Reads the screen, keeping it only if the same app was in front throughout.
+    /// After a step that opens things, an app still on its way is given two more goes.
+    private func read(withImage: Bool, arriving: Bool) throws -> ScreenState {
+        var goes = arriving ? 3 : 0
+        while true {
+            if goes > 0 { lookedAt = driver.frontApp; goes -= 1 } else { try stepAside() }
+            let state = driver.screen(withImage: withImage)
+            if driver.frontApp == lookedAt { return state }
+        }
+    }
+
+    /// The start and end of a drag, or every point of a drawing.
+    private func dragPoints(_ input: [String: Any]) throws -> [(x: Int, y: Int)] {
+        guard let state = last else { throw ToolError(message: "Call look first.") }
+        func end(_ element: String, _ x: String, _ y: String) throws -> (x: Int, y: Int) {
+            if let n = input[element] as? Int {
+                guard n >= 1, n <= min(state.elements.count, ScreenState.maxElements) else {
+                    throw ToolError(message: "There is no element \(n) on the last screen. Call look first.")
+                }
+                return state.elements[n - 1].grip
+            }
+            if let x = input[x] as? Int, let y = input[y] as? Int { return (x, y) }
+            throw ToolError(message: "Give a start (element, or x and y) and an end (to_element, or to_x and to_y), or a path.")
+        }
+        let points: [(x: Int, y: Int)]
+        if let path = input["path"] as? [[Int]], !path.isEmpty {
+            guard (2...50).contains(path.count), path.allSatisfy({ $0.count == 2 }) else {
+                throw ToolError(message: "path is 2 to 50 points, each [x, y].")
+            }
+            points = path.map { (x: $0[0], y: $0[1]) }
+        } else {
+            points = [try end("element", "x", "y"), try end("to_element", "to_x", "to_y")]
+        }
+        for point in points {
+            // Swipes from the very edges leave the app or open the system's panels.
+            guard point.x >= 0, point.x < state.width, point.y >= 20, point.y < state.height - 30 else {
+                throw ToolError(message: "Keep the drag on the screen and away from its top and bottom edges.")
+            }
+            if let top = state.keyboardTop, point.y >= top {
+                throw ToolError(message: "That is on the keyboard. Use type_text.")
+            }
+        }
+        return points
+    }
+
+    private func tap(_ target: (x: Int, y: Int, element: ScreenElement?), long: Bool, askBeforeSending: Bool) throws {
+        let label = target.element.map { $0.label.isEmpty ? $0.value : $0.label } ?? ""
+        let what = label.isEmpty ? "\(target.x),\(target.y)" : "“\(ScreenState.clip(label))”"
+        try keepOffOwnApp()
+        // Keys are not in the element list, so a tap there could type or send anything unchecked.
+        if let top = last?.keyboardTop, target.y >= top {
+            throw ToolError(message: "That is on the keyboard. Use type_text; set submit to press Return.")
+        }
+        if Safety.tapNeedsYes(label: label, screen: last, app: driver.frontApp, askBeforeSending: askBeforeSending) {
+            try permit("Tap \(what) in \(appName)?")
+        }
+        sink.emit(.action, "\(long ? "Hold" : "Tap") \(what)")
+        driver.tap(x: target.x, y: target.y, long: long)
+    }
+
+    /// Several buttons that stay put, without going back to the model in between.
+    /// Each is tapped only if the screen still shows it as the model saw it, and
+    /// is checked like any single tap.
+    private func tapInTurn(_ numbers: [Int], askBeforeSending: Bool) throws -> (String, Bool) {
+        guard let planned = last else { throw ToolError(message: "Call look first.") }
+        let shown = min(planned.elements.count, ScreenState.maxElements)
+        guard numbers.count <= 20, numbers.allSatisfy({ $0 >= 1 && $0 <= shown }) else {
+            throw ToolError(message: "elements is up to 20 numbers from the last screen.")
+        }
+        let wanted = numbers.map { planned.elements[$0 - 1] }
+        for (done, element) in wanted.enumerated() {
+            if done > 0 {
+                if sink.isCancelled { throw CancellationError() }
+                let stopped = "Tapped \(done) of \(wanted.count), then stopped because "
+                if try stepAside() { return (stopped + "the person used the phone.", false) }
+                let now = try read(withImage: false, arriving: false)
+                last = now
+                // Without a name there is no telling that it is still the same thing.
+                guard !element.label.isEmpty, now.stillShows(element, since: planned) else {
+                    return (stopped + "the screen changed. Choose again from this one.", false)
+                }
+            }
+            do {
+                try tap((element.centerX, element.centerY, Self.riskiest(element, in: last ?? planned)),
+                        long: false, askBeforeSending: askBeforeSending)
+            } catch let error as ToolError {
+                // The model keeps numbering from the screen it saw, and learns how far this got.
+                last = planned
+                throw ToolError(message: "Tapped \(done) of \(wanted.count), then stopped. \(error.message)")
+            }
+        }
+        return ("Tapped all \(wanted.count). Check that each one took.", false)
     }
 
     private var appName: String { last?.app.components(separatedBy: " (").first ?? "this app" }
@@ -227,13 +424,16 @@ public final class Agent {
         }
     }
 
-    private func permit(_ question: String) throws {
-        if !sink.ask(question) {
+    private func permit(_ question: String, touching: Bool = true) throws {
+        let yes = sink.ask(question)
+        // Answering may have brought the chat to the front. A no given from
+        // another app leaves the person there.
+        if yes || driver.frontApp == driver.ownApp { driver.resume(lookedAt) }
+        if !yes {
             throw ToolError(message: "The user said no. Do not try this again or work around it; say what you did not do.")
         }
-        // Answering may have brought the chat to the front.
-        driver.resume()
-        try keepOffOwnApp()
+        if touching { try keepOffOwnApp() }
+        try stepAside()
     }
 
     private func target(_ input: [String: Any]) throws -> (x: Int, y: Int, element: ScreenElement?) {
@@ -305,6 +505,11 @@ public final class Agent {
     Tap by element number. When the list is sparse or the layout matters, call look with screenshot true. \
     Image pixels are the same as tap coordinates. Every action returns the new screen, so do not call look after an action.
 
+    Use drag for sliders, reordering, swiping a row and drawing. To replace what a field holds, use \
+    clear_text and then type_text. Use paste for what is on the clipboard. \
+    When you already know several taps on one screen (a keypad, a calculator, switches), send them together \
+    as tap's elements.
+
     Work directly: open the app you need with open_app (no need to go to the Home Screen first) and take \
     the fewest steps that finish the job. If something is off screen, scroll. If a screen is still loading, wait.
 
@@ -315,7 +520,8 @@ public final class Agent {
     When you are done, answer in one to three short sentences of plain text with no markdown, because it \
     is read aloud. Say what you did or what you found, and say plainly if something did not work. \
     If the user wanted to end up in an app (play something, navigate, open a page), leave them there. \
-    If they asked for information they will want to read, call return_to_chat before answering. \
+    If they asked for information they will want to read, call return_to_chat before answering; it takes \
+    them back to wherever they asked from. \
     If the request needs no action on the phone, just answer it.
     """
 
@@ -332,16 +538,25 @@ public final class Agent {
                  ["name": string], required: ["name"]),
             tool("look", "Read the current screen again. Set screenshot to true to also get a picture.",
                  ["screenshot": bool]),
-            tool("tap", "Tap an element by number, or a point by x and y. long_press holds instead.",
-                 ["element": integer, "x": integer, "y": integer, "long_press": bool]),
+            tool("tap", "Tap an element by number, or a point by x and y. long_press holds instead. To press several "
+                 + "buttons that stay where they are, give elements: numbers from this screen, tapped in turn.",
+                 ["element": integer, "x": integer, "y": integer, "long_press": bool,
+                  "elements": ["type": "array", "items": integer]]),
             tool("type_text", "Type into the focused field (tap the field first). submit presses Return afterwards.",
                  ["text": string, "submit": bool], required: ["text"]),
             tool("scroll", "Scroll to see more in that direction.",
                  ["direction": ["type": "string", "enum": ["up", "down", "left", "right"]]], required: ["direction"]),
+            tool("drag", "Press at one place, move to another and let go: move a slider, swipe a row, reorder a list, "
+                 + "drag and drop, or draw. Start with element or x and y; end with to_element or to_x and to_y. "
+                 + "To draw, give path instead: [x, y] points joined by strokes. hold picks something up first.",
+                 ["element": integer, "x": integer, "y": integer, "to_element": integer, "to_x": integer, "to_y": integer,
+                  "path": ["type": "array", "items": ["type": "array", "items": integer]], "hold": bool]),
+            tool("clear_text", "Empty the field that has the keyboard (tap it first)."),
+            tool("paste", "Paste the clipboard into the field that has the keyboard (tap it first)."),
             tool("open_url", "Open a web page or a deep link such as maps://?q=coffee.", ["url": string], required: ["url"]),
             tool("press_home", "Go to the Home Screen."),
             tool("wait", "Wait for something to load.", ["seconds": ["type": "number"]]),
-            tool("return_to_chat", "Bring the auto-chat chat to the front so the user can read your answer."),
+            tool("return_to_chat", "Go back to where the user asked from, so they can read your answer."),
         ]
     }
 }

@@ -17,6 +17,13 @@ public struct ScreenElement: Equatable {
 
     public var centerX: Int { x + width / 2 }
     public var centerY: Int { y + height / 2 }
+
+    /// Where to take hold of it: a slider by its thumb, anything else by the middle.
+    var grip: (x: Int, y: Int) {
+        guard type == "Slider", value.hasSuffix("%"), let percent = Double(value.dropLast()) else { return (centerX, centerY) }
+        let thumb = 28.0
+        return (x + Int(thumb / 2 + (Double(width) - thumb) * percent / 100), centerY)
+    }
 }
 
 public struct ScreenState: Equatable {
@@ -51,6 +58,23 @@ public struct ScreenState: Equatable {
         if elements.count > Self.maxElements { lines.append("... \(elements.count - Self.maxElements) more not shown; scroll to see them") }
         if elements.isEmpty { lines.append("(no readable elements; call look with screenshot true)") }
         return lines.joined(separator: "\n")
+    }
+
+    /// Whether an element seen on `before` is still there with nothing new over
+    /// it, on what is still the same page.
+    func stillShows(_ element: ScreenElement, since before: ScreenState) -> Bool {
+        func name(_ e: ScreenElement) -> String { "\(e.type)|\(e.label)|\(e.x),\(e.y),\(e.width),\(e.height)" }
+        func there(_ screen: ScreenState) -> [String] {
+            screen.elements.filter {
+                element.centerX >= $0.x && element.centerX < $0.x + $0.width
+                    && element.centerY >= $0.y && element.centerY < $0.y + $0.height
+            }.map(name)
+        }
+        func page(_ screen: ScreenState) -> [String] {
+            screen.elements.filter { $0.type == "NavigationBar" || $0.type == "Alert" }.map { $0.type + $0.label }
+        }
+        let now = there(self), then = there(before)
+        return app == before.app && page(self) == page(before) && now.contains(name(element)) && now.allSatisfy(then.contains)
     }
 
     /// The element a tap at this point would land on: the smallest one that contains it.

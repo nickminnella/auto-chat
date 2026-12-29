@@ -12,8 +12,6 @@ final class PhoneControl: PhoneDriver {
     private lazy var size: CGSize = springboard.frame.size
     private lazy var installed: [String: String] = Self.installedApps()
     private var lastOpened: String?
-    /// Bundle id of the app on screen at the last read.
-    private var seen: String?
 
     var ownApp: String { Self.chatID }
 
@@ -30,9 +28,8 @@ final class PhoneControl: PhoneDriver {
     // MARK: - Seeing
 
     func screen(withImage: Bool) -> ScreenState {
-        var (name, app, bundle) = front()
-        seen = bundle
-        if springboard.alerts.firstMatch.exists { (name, app, seen) = ("System alert", springboard, nil) }
+        var (name, app, _) = front()
+        if springboard.alerts.firstMatch.exists { (name, app) = ("System alert", springboard) }
         var elements: [ScreenElement] = []
         var keyboardTop: Int?
         if let app, let root = try? app.snapshot() {
@@ -210,8 +207,24 @@ final class PhoneControl: PhoneDriver {
 
     func tap(x: Int, y: Int, long: Bool) {
         let target = point(CGFloat(x), CGFloat(y))
+        let before = others()
         if long { target.press(forDuration: 0.9) } else { target.tap() }
         wait(seconds: 0.5)
+        settle(atMost: before)
+    }
+
+    /// How many apps are listed besides the Home Screen.
+    private func others() -> Int {
+        let home = Self.pid(of: springboard)
+        return activePIDs().filter { $0 != home }.count
+    }
+
+    /// Lets an app switch that the last step started finish, so that it is not
+    /// taken for the person switching. Mid-switch both apps are listed. Apps that
+    /// were listed all along (a floating video, say) are not waited for.
+    private func settle(atMost before: Int) {
+        let deadline = Date().addingTimeInterval(2)
+        while others() > max(before, 1), Date() < deadline { wait(seconds: 0.1) }
     }
 
     func type(_ text: String, submit: Bool) throws {
@@ -219,8 +232,68 @@ final class PhoneControl: PhoneDriver {
         guard app.keyboards.firstMatch.waitForExistence(timeout: 1.5) else {
             throw ModelError("No keyboard is up. Tap the text field first.")
         }
+        let before = others()
         app.typeText(submit ? text + "\n" : text)
         wait(seconds: 0.3)
+        settle(atMost: before)
+    }
+
+    func drag(_ points: [(x: Int, y: Int)], hold: Bool) {
+        for (leg, (from, to)) in zip(points, points.dropFirst()).enumerated() {
+            // Held still at the end, so a list does not fling and a slider stays put.
+            point(CGFloat(from.x), CGFloat(from.y))
+                .press(forDuration: hold && leg == 0 ? 0.8 : 0.05,
+                       thenDragTo: point(CGFloat(to.x), CGFloat(to.y)),
+                       withVelocity: .default, thenHoldForDuration: 0.1)
+        }
+        wait(seconds: 0.4)
+    }
+
+    private func focusedField() throws -> (XCUIApplication, XCUIElement) {
+        guard let app = front().app else { throw ModelError("I can't type into this app.") }
+        let field = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        guard field.waitForExistence(timeout: 1.5) else {
+            throw ModelError("No field has the keyboard. Tap the text field first.")
+        }
+        return (app, field)
+    }
+
+    /// An empty field reports its placeholder as its value.
+    private func contents(of field: XCUIElement) -> String {
+        let value = field.value as? String ?? ""
+        return value == field.placeholderValue ? "" : value
+    }
+
+    func focusedText() -> String? {
+        (try? focusedField()).map { contents(of: $0.1) }
+    }
+
+    func clearText() throws {
+        let (app, field) = try focusedField()
+        if contents(of: field).isEmpty { return }
+        let delete = XCUIKeyboardKey.delete.rawValue
+        field.typeKey("a", modifierFlags: .command)
+        app.typeText(delete)
+        wait(seconds: 0.3)
+        // Where select-all is not understood, delete backwards from the end.
+        if !contents(of: field).isEmpty {
+            field.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.9)).tap()
+            app.typeText(String(repeating: delete, count: min(contents(of: field).count, 500)))
+            wait(seconds: 0.3)
+        }
+        guard contents(of: field).isEmpty else { throw ModelError("The field still has text in it.") }
+    }
+
+    func paste() throws {
+        let (app, field) = try focusedField()
+        field.press(forDuration: 1.0)
+        for item in [app.menuItems["Paste"], app.buttons["Paste"]] where item.waitForExistence(timeout: 1.5) {
+            item.tap()
+            wait(seconds: 0.4)
+            return
+        }
+        throw ModelError("No Paste button appeared. The clipboard may be empty.")
     }
 
     func scroll(_ direction: ScrollDirection) {
@@ -241,27 +314,26 @@ final class PhoneControl: PhoneDriver {
     }
 
     func openURL(_ url: URL) throws {
+        let before = others()
         XCUIDevice.shared.system.open(url)
         wait(seconds: 1.2)
+        settle(atMost: before)
     }
 
     func pressHome() {
         XCUIDevice.shared.press(.home)
         wait(seconds: 0.5)
+        let deadline = Date().addingTimeInterval(1)
+        while others() > 0, Date() < deadline { wait(seconds: 0.1) }
     }
 
-    func resume() {
-        guard let seen, seen != Self.chatID else { return }
-        if seen == "com.apple.springboard" {
-            if chatIsFront { pressHome() }
-            return
-        }
-        let app = XCUIApplication(bundleIdentifier: seen)
-        if front().bundle != seen {
-            lastOpened = seen
-            app.activate()
-            _ = arrives(app, within: 4)
-        }
+    func resume(_ bundle: String?) {
+        guard let bundle, front().bundle != bundle else { return }
+        if bundle == "com.apple.springboard" { return pressHome() }
+        let app = XCUIApplication(bundleIdentifier: bundle)
+        lastOpened = bundle
+        app.activate()
+        _ = arrives(app, within: 4)
     }
 
     func returnToChat() {

@@ -45,6 +45,46 @@ public enum Safety {
             || has(label, sendingWords) && (askBeforeSending || involvesMoney(screen, app: app))
     }
 
+    /// What a drag would touch that needs a yes, or nil. Besides dragging onto
+    /// or from a button that pays or deletes, a quick sideways swipe on a list
+    /// row can delete it, and one where money is can pay ("slide to send").
+    public static func dragRisk(_ points: [(x: Int, y: Int)], screen: ScreenState, app: String?,
+                                askBeforeSending: Bool) -> String? {
+        func under(_ point: (x: Int, y: Int)) -> [ScreenElement] {
+            screen.elements.filter {
+                $0.type != "Window" && point.x >= $0.x && point.x < $0.x + $0.width
+                    && point.y >= $0.y && point.y < $0.y + $0.height
+                    && $0.width * $0.height < screen.width * screen.height / 4
+            }
+        }
+        // Every point can be a touch: a stroke that ends where it began is a tap.
+        for element in points.flatMap(under)
+        where tapNeedsYes(label: element.label, screen: screen, app: app, askBeforeSending: askBeforeSending) {
+            return element.label
+        }
+        // Sideways strokes on a row can add up to deleting it, held first or not.
+        var travel = 0
+        for (from, to) in zip(points, points.dropFirst()) {
+            let across = abs(to.x - from.x)
+            guard across > abs(to.y - from.y) else { continue }
+            let there = under(from)
+            // Some sliders only show up as a nameless cell holding a percentage.
+            if there.contains(where: {
+                ["Slider", "Picker", "PickerWheel", "SegmentedControl"].contains($0.type)
+                    || ($0.type == "Cell" && $0.label.isEmpty && $0.value.hasSuffix("%"))
+            }) { continue }
+            let row = there.contains {
+                $0.type == "Cell" || $0.width >= screen.width * 4 / 5 && (30...screen.height / 6).contains($0.height)
+            }
+            guard row || involvesMoney(screen, app: app) else { continue }
+            travel += across
+            if travel > screen.width / 5 { return there.first { !$0.label.isEmpty }?.label ?? "this row" }
+        }
+        return nil
+    }
+
+    public static func isBrowser(_ app: String?) -> Bool { app.map(browsers.contains) ?? true }
+
     /// A payment app, or an amount of money on the screen.
     public static func involvesMoney(_ screen: ScreenState?, app: String?) -> Bool {
         if app.map(moneyApps.contains) == true { return true }
@@ -125,14 +165,18 @@ public struct Approval {
     public private(set) var question: String?
     public private(set) var id = 0
     public private(set) var answer: Bool?
+    /// The question is whether to carry on after the person took the phone.
+    public private(set) var isPause = false
 
     public init() {}
 
-    public mutating func ask(_ text: String) { id += 1; question = text; answer = nil }
+    public mutating func ask(_ text: String, pause: Bool = false) {
+        id += 1; question = text; answer = nil; isPause = pause
+    }
 
     public mutating func reply(_ allow: Bool, to asked: Int) {
         if question != nil, asked == id, answer == nil { answer = allow }
     }
 
-    public mutating func clear() { question = nil; answer = nil }
+    public mutating func clear() { question = nil; answer = nil; isPause = false }
 }
