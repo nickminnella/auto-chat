@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var tunnel: Bool?
     @State private var armResult: String?
+    @State private var macResult: String?
 
     var body: some View {
         @Bindable var model = model
@@ -16,6 +17,43 @@ struct SettingsView: View {
         let chosen = Binding(get: { model.model(for: provider) }, set: { model.setModel($0, for: provider) })
         NavigationStack {
             Form {
+                Section("Account") {
+                    LabeledContent("Signed in as", value: model.user)
+                    Button("Sign out", role: .destructive) { dismiss(); model.signOut() }
+                        .disabled(model.isWorking || model.sending)
+                }
+
+                Section {
+                    Picker("Run tasks on", selection: $model.onMac) {
+                        Text("This iPhone").tag(false)
+                        Text("My Mac").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    if model.onMac {
+                        TextField("Mac's Tailscale IP address", text: $model.macAddress)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        SecureField("Code from the Mac", text: $model.macCode)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        row("Mac", model.engine == .offline ? "Not connected" : "Connected", ok: model.engine != .offline)
+                        Button("Test connection") {
+                            macResult = nil
+                            Task { macResult = await model.startEngine() ? "Connected." : model.notice }
+                        }
+                        if let macResult { Text(macResult).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                } header: {
+                    Text("Run tasks on")
+                } footer: {
+                    if model.onMac {
+                        Text("On the Mac, run sh scripts/simulator.sh remote. Tasks run on a simulated iPhone there, so this screen is left alone. It has Apple's apps only, none of your apps, accounts or data. Replies aren't spoken, and banners stop about half a minute after you leave auto-chat.")
+                    }
+                }
+                .disabled(model.isWorking || model.sending)
+
                 Section("Provider") {
                     Picker("Provider", selection: $model.provider) {
                         ForEach(Provider.allCases) { Text($0.title).tag($0) }
@@ -68,33 +106,36 @@ struct SettingsView: View {
                     Text("Paying and deleting always ask. With this off, messages, posts, searches and web links go without asking, so a web page could trick auto-chat into sending out what is on screen. Replies use the voice from Settings ▸ Accessibility.")
                 }
 
-                Section {
-                    row("Engine", model.engine == .offline ? "Off" : "Running", ok: model.engine != .offline)
-                    if model.engine == .offline {
-                        Button("Start engine") { dismiss(); Task { await model.startEngine() } }
-                    } else {
-                        Button("Stop engine", role: .destructive) { Task { await model.quitEngine() } }
+                // The rest is about the engine on this iPhone.
+                if !model.onMac {
+                    Section {
+                        row("Engine", model.engine == .offline ? "Off" : "Running", ok: model.engine != .offline)
+                        if model.engine == .offline {
+                            Button("Start engine") { dismiss(); Task { await model.startEngine() } }
+                        } else {
+                            Button("Stop engine", role: .destructive) { Task { await model.quitEngine() } }
+                        }
+                    } header: {
+                        Text("Engine")
                     }
-                } header: {
-                    Text("Engine")
-                }
 
-                Section {
-                    row("Pairing file", Rearm.hasPairing ? "Added" : "Missing", ok: Rearm.hasPairing)
-                    row("Developer image", Rearm.hasImage ? "Added" : "Missing", ok: Rearm.hasImage)
-                    row("LocalDevVPN", tunnel == nil ? "Checking" : tunnel! ? "Connected" : "Not connected", ok: tunnel == true)
-                    if tunnel == false {
-                        Button("Connect LocalDevVPN") { connectVPN() }
+                    Section {
+                        row("Pairing file", Rearm.hasPairing ? "Added" : "Missing", ok: Rearm.hasPairing)
+                        row("Developer image", Rearm.hasImage ? "Added" : "Missing", ok: Rearm.hasImage)
+                        row("LocalDevVPN", tunnel == nil ? "Checking" : tunnel! ? "Connected" : "Not connected", ok: tunnel == true)
+                        if tunnel == false {
+                            Button("Connect LocalDevVPN") { connectVPN() }
+                        }
+                        Button(model.rearming ? "Re-arming…" : "Re-arm now") {
+                            Task { armResult = await model.rearm() ?? "Armed. The engine can start." }
+                        }
+                        .disabled(model.rearming || !Rearm.isSetUp)
+                        if let armResult { Text(armResult).font(.footnote).foregroundStyle(.secondary) }
+                    } header: {
+                        Text("After a restart")
+                    } footer: {
+                        Text("A restart removes Apple's developer image. Connect LocalDevVPN, then tap Start. No Mac needed.")
                     }
-                    Button(model.rearming ? "Re-arming…" : "Re-arm now") {
-                        Task { armResult = await model.rearm() ?? "Armed. The engine can start." }
-                    }
-                    .disabled(model.rearming || !Rearm.isSetUp)
-                    if let armResult { Text(armResult).font(.footnote).foregroundStyle(.secondary) }
-                } header: {
-                    Text("After a restart")
-                } footer: {
-                    Text("A restart removes Apple's developer image. Connect LocalDevVPN, then tap Start. No Mac needed.")
                 }
             }
             .navigationTitle("Settings")

@@ -18,7 +18,8 @@ A100000000000000000000FF = { isa = PBXFileReference; lastKnownFileType = text.xc
 		A10000000000000000000004 = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
 		A10000000000000000000005 = { isa = PBXFileSystemSynchronizedRootGroup; path = Engine; sourceTree = "<group>"; };
 		A10000000000000000000006 = { isa = PBXFileSystemSynchronizedRootGroup; path = Shared; sourceTree = "<group>"; };
-		A10000000000000000000002 = { isa = PBXGroup; children = (A10000000000000000000004, A10000000000000000000005, A10000000000000000000006, A100000000000000000000FF, A10000000000000000000003); sourceTree = "<group>"; };
+		A100000000000000000000F1 = { isa = PBXFileSystemSynchronizedRootGroup; name = Local; path = Local/Sources; sourceTree = "<group>"; };
+		A10000000000000000000002 = { isa = PBXGroup; children = (A10000000000000000000004, A10000000000000000000005, A10000000000000000000006, A100000000000000000000F1, A100000000000000000000FF, A10000000000000000000003); sourceTree = "<group>"; };
 		A10000000000000000000003 = { isa = PBXGroup; children = (A10000000000000000000007, A10000000000000000000008); name = Products; sourceTree = "<group>"; };
 
 /* targets */
@@ -28,7 +29,7 @@ A100000000000000000000FF = { isa = PBXFileReference; lastKnownFileType = text.xc
 			buildPhases = (A1000000000000000000000B, A1000000000000000000000C, A1000000000000000000000D);
 			buildRules = ();
 			dependencies = ();
-			fileSystemSynchronizedGroups = (A10000000000000000000004, A10000000000000000000006);
+			fileSystemSynchronizedGroups = (A10000000000000000000004, A10000000000000000000006, A100000000000000000000F1);
 			name = "auto-chat";
 			packageProductDependencies = (A10000000000000000000013);
 			productName = "auto-chat";
@@ -121,7 +122,7 @@ A100000000000000000000FF = { isa = PBXFileReference; lastKnownFileType = text.xc
 				SWIFT_OBJC_BRIDGING_HEADER = App/Bridge.h;
 				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(PROJECT_DIR)/Bridge/lib/$(PLATFORM_NAME)");
 				OTHER_LDFLAGS = ("$(inherited)", "-lbridge", "-liconv", "-framework", Security, "-framework", SystemConfiguration);
-				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", /System/Developer/Library/Frameworks, /System/Developer/usr/lib);
 				ENABLE_PREVIEWS = YES;
 			};
 			name = Debug;
@@ -137,7 +138,7 @@ A100000000000000000000FF = { isa = PBXFileReference; lastKnownFileType = text.xc
 				SWIFT_OBJC_BRIDGING_HEADER = App/Bridge.h;
 				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(PROJECT_DIR)/Bridge/lib/$(PLATFORM_NAME)");
 				OTHER_LDFLAGS = ("$(inherited)", "-lbridge", "-liconv", "-framework", Security, "-framework", SystemConfiguration);
-				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", /System/Developer/Library/Frameworks, /System/Developer/usr/lib);
 				ENABLE_PREVIEWS = YES;
 			};
 			name = Release;

@@ -39,6 +39,8 @@ public struct Chats: Codable, Equatable {
 
     /// Puts a line in the chat its task was asked in, or else the open one.
     public mutating func add(_ line: Line, run: String, now: Date = Date()) {
+        // Going from one Mac to another and back reads the first one's events again.
+        guard !all.contains(where: { $0.lines.contains { $0.id == line.id } }) else { return }
         guard let index = all.firstIndex(where: { $0.runs.contains(run) })
                 ?? all.firstIndex(where: { $0.id == currentID }) else { return }
         if !all[index].runs.contains(run) { all[index].runs = Array((all[index].runs + [run]).suffix(Self.maxRuns)) }

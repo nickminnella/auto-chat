@@ -30,14 +30,20 @@ public enum AppCatalog {
     /// `installed` is the phone's own name → bundle id list, when iOS will give it to us.
     public static func resolve(_ name: String, installed: [String: String] = [:]) -> String? {
         var wanted = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let phone = Dictionary(installed.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
+        // The phone's own name as it stands, so "Cash App" and "Booking.com" are not taken apart.
+        if let exact = phone[wanted] { return exact }
         if wanted.hasSuffix(" app") { wanted = String(wanted.dropLast(4)) }
         if wanted.isEmpty { return nil }
         // Already a bundle id.
         if wanted.contains("."), !wanted.contains(" ") { return name.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let phone = Dictionary(installed.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
         if let exact = phone[wanted] ?? builtIn[wanted] { return exact }
-        // "google map" → "google maps": a unique prefix match, shortest name first.
-        let near = phone.merging(builtIn) { a, _ in a }.filter { $0.key.hasPrefix(wanted) && wanted.count >= 3 }
-        return near.min { $0.key.count < $1.key.count }?.value
+        // "google map" → "google maps": a prefix match, the phone's apps first, then the shortest name.
+        guard wanted.count >= 3 else { return nil }
+        for list in [phone, builtIn] {
+            let near = list.keys.filter { $0.hasPrefix(wanted) }
+            if let best = near.min(by: { ($0.count, $0) < ($1.count, $1) }) { return list[best] }
+        }
+        return nil
     }
 }

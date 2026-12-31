@@ -88,7 +88,11 @@ final class AutoEngine: XCTestCase, UNUserNotificationCenterDelegate, AgentSink 
         notify(title: pause ? "auto-chat paused" : "Allow this?", body: question,
                category: pause ? "PAUSE" : "ASK", id: "ask", question: store.questionID)
         // Someone who has taken their phone back may be a while.
-        let deadline = Date().addingTimeInterval(pause ? 1800 : 120)
+        var patience: TimeInterval = pause ? 1800 : 120
+        #if targetEnvironment(simulator)
+        patience = 1800 // whoever asked is elsewhere, and no banner from here reaches them
+        #endif
+        let deadline = Date().addingTimeInterval(patience)
         var answer: Bool?
         while answer == nil, Date() < deadline, !store.cancelled {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
@@ -241,14 +245,14 @@ final class Store {
     }
 }
 
-/// A loopback-only HTTP server.
+/// A loopback-only HTTP server. From another machine it is reached through `tailscale serve`,
+/// which forwards to the loopback address.
 final class Server {
     private let listener: NWListener
     private let store: Store
     private let onStop: () -> Void
     private let queue = DispatchQueue(label: "autochat.server")
-    private let channel = Channel(secret: Secret.value)
-    private var replays = ReplayGuard() // touched only on the queue
+    private var gate = Gate(secret: Secret.value) // touched only on the queue
 
     init(store: Store, onStop: @escaping () -> Void) throws {
         self.store = store
@@ -273,8 +277,11 @@ final class Server {
             var buffer = soFar
             if let data { buffer.append(data) }
             if let request = HTTPRequest.parse(buffer) {
-                connection.send(content: self.answer(request),
-                                completion: .contentProcessed { _ in connection.cancel() })
+                let reply = self.gate.answer(request, route: self.route)
+                // Another machine asks the time after missing an answer, so these show a shaky link.
+                let status = String(decoding: reply.prefix(12).suffix(3), as: UTF8.self)
+                if request.path == Wire.timePath || status == "403" { NSLog("AutoEngine: %@ %@", request.path, status) }
+                connection.send(content: reply, completion: .contentProcessed { _ in connection.cancel() })
             } else if complete || error != nil || buffer.count > 1_000_000 {
                 connection.cancel()
             } else {
@@ -283,22 +290,10 @@ final class Server {
         }
     }
 
-    /// Only a fresh request sealed with our secret is acted on, and the answer
-    /// is sealed to that request.
-    private func answer(_ request: HTTPRequest) -> Data {
-        guard request.method == "POST",
-              let opened = channel.open(request: request.body, path: request.path),
-              replays.admit(id: opened.id, sent: opened.sent)
-        else { return HTTPRequest.response(status: 403, body: Data()) }
-        let (status, body) = route(request.path, opened.body)
-        let sealed = (try? channel.seal(response: body, status: status, to: opened.id)) ?? Data()
-        return HTTPRequest.response(status: status, body: sealed)
-    }
-
     private func route(_ path: String, _ body: Data) -> (Int, Data) {
         let ok = Data(#"{"ok":true}"#.utf8), no = Data(#"{"ok":false}"#.utf8)
         switch path {
-        case "/status":
+        case Wire.statusPath:
             guard let query = try? JSONDecoder().decode(StatusQuery.self, from: body) else { return (400, no) }
             let status = store.status(after: query.after, boot: query.boot)
             return (200, (try? JSONEncoder().encode(status)) ?? no)

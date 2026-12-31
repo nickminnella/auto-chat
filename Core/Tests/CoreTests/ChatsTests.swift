@@ -50,4 +50,14 @@ final class ChatsTests: XCTestCase {
         XCTAssertFalse(chats.history.contains { $0.title == "chat 1" })
         XCTAssertEqual(try JSONDecoder().decode(Chats.self, from: JSONEncoder().encode(chats)), chats)
     }
+
+    func testAnEventReadAgainIsNotAddedTwice() {
+        var chats = Chats()
+        let line = Line(id: "boot-1", kind: .reply, text: "Done.")
+        chats.add(line, run: "a")
+        chats.startNew()
+        chats.add(line, run: "a")
+        chats.add(line, run: "b")
+        XCTAssertEqual(chats.history.flatMap(\.lines), [line])
+    }
 }

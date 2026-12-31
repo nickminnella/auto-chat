@@ -7,12 +7,14 @@ struct AutoChatApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ChatView()
-                .environment(model)
-                .tint(Theme.accent)
+            Group {
+                if model.user.isEmpty { LoginView() } else { ChatView() }
+            }
+            .environment(model)
+            .tint(Theme.accent)
         }
         .onChange(of: phase, initial: true) { _, now in
-            if now == .active { model.startPolling() } else if now == .background { model.stopPolling() }
+            if now == .active { model.startPolling() } else if now == .background { model.enterBackground() }
         }
     }
 }

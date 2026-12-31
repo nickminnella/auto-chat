@@ -2,6 +2,17 @@ import Core
 import Observation
 import SwiftUI
 import UIKit
+import UserNotifications
+
+/// Shows a banner even while iOS still counts the app as in front, as it can for a moment on leaving.
+private final class Banners: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = Banners()
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+}
 
 @MainActor @Observable
 final class AppModel {
@@ -10,6 +21,8 @@ final class AppModel {
     struct Asked: Equatable { var id: Int; var text: String; var paused: Bool }
     enum Engine: Equatable { case offline, starting, ready, busy, asking }
 
+    /// Who is signed in; empty when nobody is.
+    private(set) var user = Keychain.read(account: Keychain.user)
     private(set) var engine: Engine = .offline
     private(set) var chats = Chats()
     var lines: [Line] { chats.current.lines }
@@ -47,11 +60,35 @@ final class AppModel {
     /// Saved under the name of the switch it replaced, so that choice carries over.
     var askBeforeSending: Bool { didSet { defaults.set(askBeforeSending, forKey: "confirmRisky") } }
 
-    private let client = EngineClient()
+    /// Tasks run on a simulated iPhone on a Mac, so this screen is left alone.
+    var onMac: Bool {
+        didSet {
+            defaults.set(onMac, forKey: "onMac")
+            connect()
+            if onMac { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+        }
+    }
+    var macAddress: String { didSet { defaults.set(macAddress, forKey: "macAddress"); connect() } }
+    var macCode: String {
+        didSet {
+            Keychain.write(macCode.trimmingCharacters(in: .whitespacesAndNewlines), account: Keychain.macCode)
+            connect()
+        }
+    }
+
+    /// Nil while the Mac's address can't be read.
+    private var client: EngineClient?
     private let defaults = UserDefaults.standard
     private var poller: Task<Void, Never>?
+    private var background = UIBackgroundTaskIdentifier.invalid
     private var boot = ""
     private var lastEvent = 0
+    /// Polls in a row that got no answer.
+    private var missed = 0
+    /// A task is on its way to the engine, which does not call itself busy yet.
+    private(set) var sending = false
+    /// Each engine's place in its events is kept apart, so switching repeats nothing.
+    private var suffix: String { onMac ? ".mac" : "" }
     private var transcript: URL { Rearm.documents.appendingPathComponent("chats.json") }
 
     init() {
@@ -62,9 +99,24 @@ final class AppModel {
         thinkHarder = defaults.bool(forKey: "thinkHarder")
         speak = defaults.object(forKey: "speak") as? Bool ?? true
         askBeforeSending = defaults.object(forKey: "confirmRisky") as? Bool ?? true
-        boot = defaults.string(forKey: "boot") ?? ""
-        lastEvent = defaults.integer(forKey: "lastEvent")
+        onMac = defaults.bool(forKey: "onMac")
+        macAddress = defaults.string(forKey: "macAddress") ?? ""
+        macCode = Keychain.read(account: Keychain.macCode)
+        UNUserNotificationCenter.current().delegate = Banners.shared
+        connect()
         load()
+    }
+
+    /// Points at the engine the settings ask for, forgetting what the last one was doing.
+    private func connect() {
+        client = onMac ? EngineClient.mac(address: macAddress, code: macCode) : .phone
+        missed = 0
+        engine = .offline
+        partial = ""
+        question = nil
+        notice = nil
+        boot = defaults.string(forKey: "boot" + suffix) ?? ""
+        lastEvent = defaults.integer(forKey: "lastEvent" + suffix)
     }
 
     private func load() {
@@ -92,6 +144,7 @@ final class AppModel {
     // MARK: - Engine
 
     func startPolling() {
+        endBackground()
         Rearm.securePairing()
         poller?.cancel()
         poller = Task {
@@ -102,23 +155,53 @@ final class AppModel {
         }
     }
 
-    func stopPolling() { poller?.cancel() }
+    func stopPolling() {
+        poller?.cancel()
+        endBackground()
+    }
 
+    /// A task on the Mac carries on by itself, and nothing there can put a banner on this
+    /// phone. iOS allows about half a minute more to watch for one after the app is left.
+    func enterBackground() {
+        guard onMac, isWorking || sending else { return stopPolling() }
+        background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.stopPolling() }
+    }
+
+    private func endBackground() {
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
+    }
+
+    /// `quietly` is for a caller that will say what it finds itself.
     @discardableResult
-    func refresh() async -> Bool {
-        guard let status = await client.status(after: lastEvent, boot: boot) else {
-            if engine != .starting { engine = .offline; partial = ""; question = nil }
+    func refresh(quietly: Bool = false) async -> Bool {
+        guard let client else { return false }
+        let status = await client.status(after: lastEvent, boot: boot)
+        // Settings may have pointed somewhere else while this was on its way.
+        guard client.link === self.client?.link else { return false }
+        guard let status else {
+            missed += 1
+            // Over a network one lost answer means little, and showing it would flicker the screen.
+            if engine != .starting, !onMac || missed >= 3 { engine = .offline; partial = ""; question = nil }
             return false
         }
-        if status.boot != boot { boot = status.boot; lastEvent = 0; defaults.set(boot, forKey: "boot") }
+        missed = 0
+        if status.boot != boot { boot = status.boot; lastEvent = 0; defaults.set(boot, forKey: "boot" + suffix) }
         let new = status.events.filter { $0.id > lastEvent }
         if let last = new.last {
             for event in new {
                 chats.add(Line(id: "\(boot)-\(event.id)", kind: event.kind, text: event.text), run: event.run)
             }
             lastEvent = last.id
-            defaults.set(lastEvent, forKey: "lastEvent")
+            defaults.set(lastEvent, forKey: "lastEvent" + suffix)
             save()
+        }
+        // The engine on this phone puts up its own banners.
+        let away = onMac && !quietly && UIApplication.shared.applicationState != .active
+        if away {
+            if let asked = status.question, question?.id != status.questionID { banner("Open auto-chat to answer", asked) }
+            if let said = new.last(where: { $0.kind == .reply || $0.kind == .error }) { banner("auto-chat", said.text) }
         }
         partial = status.partial
         question = status.question.map { Asked(id: status.questionID, text: $0, paused: status.paused) }
@@ -127,20 +210,49 @@ final class AppModel {
         case .running: engine = .busy
         case .asking: engine = .asking
         }
+        if background != .invalid, engine == .ready, !sending { stopPolling() }
         return true
     }
 
-    /// Re-arms if needed, opens the engine and waits for it to answer.
+    private func banner(_ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "mac", content: content, trigger: nil))
+    }
+
+    /// For Siri: waits a moment for the Mac, so a short answer is heard without opening the app.
+    func outcome(until deadline: Date) async -> String {
+        while Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard await refresh(quietly: true) else { continue }
+            if let question { return "I need your OK. Open auto-chat to answer: \(question.text)" }
+            if engine == .ready {
+                let answer = lines.reversed().prefix { $0.kind != .user }.first { $0.kind == .reply || $0.kind == .error }
+                return answer?.text ?? "Done."
+            }
+        }
+        return "Still working on it. Open auto-chat to see how it goes."
+    }
+
+    /// Re-arms if needed, starts the engine and waits for it to answer.
+    /// A Mac's engine is started on the Mac, so there it only looks.
     @discardableResult
     func startEngine() async -> Bool {
         if await refresh() { return true }
+        if onMac {
+            guard let client else { notice = "Add your Mac's Tailscale address in Settings."; return false }
+            notice = await client.macProblem()
+            return await refresh()
+        }
         engine = .starting
         notice = nil
         var armError: String?
         if Rearm.isSetUp, await Rearm.tunnelIsUp() { armError = await rearm() }
-        guard await UIApplication.shared.open(URL(string: "autochat-engine://start")!) else {
+        if let problem = EngineLoader.start() {
             engine = .offline
-            notice = "The engine isn't installed. On a Mac, run scripts/setup-phone.sh once."
+            notice = armError ?? problem
             return false
         }
         for _ in 0..<40 {
@@ -163,8 +275,31 @@ final class AppModel {
     }
 
     func quitEngine() async {
-        await client.quit()
+        await client?.quit()
         engine = .offline
+    }
+
+    // MARK: - Signing in
+
+    var signInIsSetUp: Bool { Account.reveal(Endpoint.signIn, Endpoint.mask) != nil }
+
+    /// Nil when that worked, otherwise why not. The password is not kept.
+    func signIn(_ username: String, _ password: String, creating: Bool) async -> String? {
+        guard let url = Account.reveal(creating ? Endpoint.signUp : Endpoint.signIn, Endpoint.mask) else {
+            return Account.Problem.notSetUp.message
+        }
+        do {
+            user = try await Account.enter(username: username, password: password, creating: creating, at: url)
+            Keychain.write(user, account: Keychain.user)
+            return nil
+        } catch {
+            return (error as? Account.Problem)?.message ?? error.localizedDescription
+        }
+    }
+
+    func signOut() {
+        user = ""
+        Keychain.write("", account: Keychain.user)
     }
 
     // MARK: - Chat
@@ -179,7 +314,8 @@ final class AppModel {
         let chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
         return RunRequest(task: task, provider: provider, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
                           model: chosen.isEmpty ? provider.defaultModel : chosen,
-                          effort: thinkHarder ? "medium" : "low", speak: speak, askBeforeSending: askBeforeSending,
+                          // A Mac would say it out loud over there, to nobody.
+                          effort: thinkHarder ? "medium" : "low", speak: speak && !onMac, askBeforeSending: askBeforeSending,
                           history: Array(exchanges.suffix(4)))
     }
 
@@ -188,19 +324,28 @@ final class AppModel {
         guard !task.isEmpty, !isWorking else { return }
         guard !apiKey.isEmpty else { notice = "Add your \(provider.title) API key in Settings first."; return }
         notice = nil
-        guard await startEngine() else { return }
-        if await client.run(request(for: task)) {
+        sending = true
+        defer { sending = false }
+        // Settings can point elsewhere while this waits, and a task meant for one engine must not reach another.
+        let target = client?.link
+        guard await startEngine(), client?.link === target else { return }
+        if await run(task) {
             engine = .busy
         } else {
             notice = "The engine is busy or stopped answering."
         }
     }
 
-    func stop() async { await client.stop() }
+    /// False when the engine is busy or gone.
+    func run(_ task: String) async -> Bool {
+        await client?.run(request(for: task)) ?? false
+    }
+
+    func stop() async { await client?.stop() }
 
     func answer(_ allow: Bool, to asked: Asked) async {
         question = nil
-        await client.approve(Verdict(question: asked.id, allow: allow))
+        await client?.approve(Verdict(question: asked.id, allow: allow))
     }
 
     func newChat() {

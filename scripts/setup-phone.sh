@@ -37,6 +37,11 @@ fi
 [ -n "$UDID" ] || { echo "No iPhone on USB. Plug it in, unlock it, and trust this Mac."; exit 1; }
 
 sh scripts/prepare.sh
+# A build with no sign-in would have no way past its first screen.
+if grep -q 'signIn: \[UInt8\] = \[\]' Local/Sources/Endpoint.swift; then
+    echo "Sign-in isn't set up, so the app would have no way in. See README, Sign in."
+    exit 1
+fi
 
 # Build where the disk supports code signing (an exFAT drive does not).
 derived="$HOME/Library/Developer/Xcode/DerivedData/auto-chat-setup"
@@ -44,20 +49,34 @@ echo "== Building"
 xcodebuild build-for-testing -project auto-chat.xcodeproj -scheme auto-chat \
     -destination "id=$UDID" -derivedDataPath "$derived" -allowProvisioningUpdates -quiet
 products="$derived/Build/Products/Debug-iphoneos"
-sh scripts/patch-runner.sh "$products/AutoEngine-Runner.app"
+sh scripts/embed-engine.sh "$products"
 bundle=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$products/auto-chat.app/Info.plist")
 
 echo "== Installing"
-for app in auto-chat.app AutoEngine-Runner.app; do
-    xcrun devicectl device install app --device "$UDID" "$products/$app" >/dev/null
-    echo "installed $app"
-done
-[ "${1:-}" = "--install" ] && exit 0
-
-copy() { # <file or folder> <path inside the app's container>
+xcrun devicectl device install app --device "$UDID" "$products/auto-chat.app" >/dev/null
+echo "installed auto-chat.app"
+# Earlier versions ran the engine as a second app, which would still hold its port.
+xcrun devicectl device uninstall app --device "$UDID" "$bundle.engine.xctrunner" >/dev/null 2>&1 || true
+copy() { # <file or folder> <path inside the app's container> [bundle id]
     xcrun devicectl device copy to --device "$UDID" --domain-type appDataContainer \
-        --domain-identifier "$bundle" --source "$1" --destination "$2" >/dev/null
+        --domain-identifier "${3:-$bundle}" --source "$1" --destination "$2" >/dev/null
 }
+
+# iOS does not tell the engine which apps are installed, so give it the names.
+# Without them it cannot open, or type into, an app outside its built-in list.
+save_app_names() {
+    xcrun devicectl device info apps --device "$UDID" --include-all-apps --json-output "$work/all.json" >/dev/null &&
+        python3 -I -c '
+import json, sys
+apps = json.load(open(sys.argv[1]))["result"]["apps"]
+json.dump({a["name"]: a["bundleIdentifier"] for a in apps
+           if a.get("name") and not (a.get("hidden") or a.get("internalApp") or a.get("appClip"))},
+          open(sys.argv[2], "w"))
+' "$work/all.json" "$work/apps.json" &&
+        copy "$work/apps.json" Documents/apps.json
+}
+save_app_names && echo "saved app names" || echo "Could not save the app names; only built-in apps will open by name."
+[ "${1:-}" = "--install" ] && exit 0
 
 echo "== Developer image"
 if [ -z "${DDI_DIR:-}" ] && [ -f /Library/Developer/DeveloperDiskImages/iOS_DDI.dmg ]; then

@@ -1,8 +1,11 @@
 import Foundation
 
-/// What the app and the engine say to each other over 127.0.0.1.
+/// What the app and the engine say to each other, over 127.0.0.1 or a tailnet.
 public enum Wire {
     public static let port: UInt16 = 8765
+    public static let local = URL(string: "http://127.0.0.1:\(port)")!
+    public static let statusPath = "/status"
+    public static let timePath = "/time"
 }
 
 /// The person's answer to a question, naming which question.
@@ -76,7 +79,7 @@ public struct EngineStatus: Codable, Equatable {
     }
 }
 
-/// Just enough HTTP/1.1 for a loopback server.
+/// Just enough HTTP/1.1 for the engine's server.
 public struct HTTPRequest: Equatable {
     public var method: String
     public var path: String

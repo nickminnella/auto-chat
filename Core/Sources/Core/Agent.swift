@@ -15,6 +15,8 @@ public protocol PhoneDriver {
     /// Returns a short description of what happened; throws if the app would not open.
     func openApp(_ name: String) throws -> String
     func tap(x: Int, y: Int, long: Bool)
+    /// Presses each point in turn, with nothing in between.
+    func tapKeys(_ points: [(x: Int, y: Int)])
     func type(_ text: String, submit: Bool) throws
     func scroll(_ direction: ScrollDirection)
     /// Presses at the first point and moves through the rest, one stroke per leg.
@@ -383,7 +385,8 @@ public final class Agent {
 
     /// Several buttons that stay put, without going back to the model in between.
     /// Each is tapped only if the screen still shows it as the model saw it, and
-    /// is checked like any single tap.
+    /// is checked like any single tap. A run of number pad keys is looked at once
+    /// for all of them and pressed together.
     private func tapInTurn(_ numbers: [Int], askBeforeSending: Bool) throws -> (String, Bool) {
         guard let planned = last else { throw ToolError(message: "Call look first.") }
         let shown = min(planned.elements.count, ScreenState.maxElements)
@@ -391,8 +394,12 @@ public final class Agent {
             throw ToolError(message: "elements is up to 20 numbers from the last screen.")
         }
         let wanted = numbers.map { planned.elements[$0 - 1] }
-        for (done, element) in wanted.enumerated() {
-            if done > 0 {
+        var done = 0
+        while done < wanted.count {
+            let element = wanted[done]
+            var run = keysTogether(wanted[done...], on: last ?? planned, askBeforeSending: askBeforeSending)
+            // The model's thinking takes a while, so a run is looked at afresh even when it comes first.
+            if done > 0 || run.count > 1 {
                 if sink.isCancelled { throw CancellationError() }
                 let stopped = "Tapped \(done) of \(wanted.count), then stopped because "
                 if try stepAside() { return (stopped + "the person used the phone.", false) }
@@ -402,6 +409,18 @@ public final class Agent {
                 guard !element.label.isEmpty, now.stillShows(element, since: planned) else {
                     return (stopped + "the screen changed. Choose again from this one.", false)
                 }
+                run = keysTogether(wanted[done...], on: now, askBeforeSending: askBeforeSending)
+                run = run.prefix { now.stillShows($0, since: planned) }
+                if run.count <= 1, done > 0, wanted[done - 1] == element {
+                    run = sameAgain(wanted[done...], on: now, askBeforeSending: askBeforeSending)
+                }
+            }
+            if run.count > 1 {
+                try keepOffOwnApp()
+                for key in run { sink.emit(.action, "Tap “\(key.label)”") }
+                driver.tapKeys(run.map { ($0.centerX, $0.centerY) })
+                done += run.count
+                continue
             }
             do {
                 try tap((element.centerX, element.centerY, Self.riskiest(element, in: last ?? planned)),
@@ -411,8 +430,35 @@ public final class Agent {
                 last = planned
                 throw ToolError(message: "Tapped \(done) of \(wanted.count), then stopped. \(error.message)")
             }
+            done += 1
         }
         return ("Tapped all \(wanted.count). Check that each one took.", false)
+    }
+
+    /// The next taps that can go as one: keys of a number pad, where a press is
+    /// taken to only add a character, so the screen is not checked between them.
+    /// Never where money is, nor past a key that needs a yes.
+    private func keysTogether(_ next: ArraySlice<ScreenElement>, on screen: ScreenState,
+                              askBeforeSending: Bool) -> ArraySlice<ScreenElement> {
+        let app = driver.frontApp
+        guard !Safety.involvesMoney(screen, app: app) else { return next.prefix(0) }
+        return screen.padKeys(next).prefix {
+            !Safety.tapNeedsYes(label: Self.riskiest($0, in: screen).label, screen: screen, app: app,
+                                askBeforeSending: askBeforeSending)
+        }
+    }
+
+    /// More presses of the button just pressed, which the screen read since shows
+    /// unchanged: they go as one too. Under the same limits as the keys of a pad.
+    private func sameAgain(_ next: ArraySlice<ScreenElement>, on screen: ScreenState,
+                           askBeforeSending: Bool) -> ArraySlice<ScreenElement> {
+        let app = driver.frontApp
+        guard let button = next.first, button.type == "Button", button.enabled,
+              !Safety.involvesMoney(screen, app: app),
+              !Safety.tapNeedsYes(label: Self.riskiest(button, in: screen).label, screen: screen, app: app,
+                                  askBeforeSending: askBeforeSending)
+        else { return next.prefix(0) }
+        return next.prefix { $0 == button }
     }
 
     private var appName: String { last?.app.components(separatedBy: " (").first ?? "this app" }
@@ -507,8 +553,8 @@ public final class Agent {
 
     Use drag for sliders, reordering, swiping a row and drawing. To replace what a field holds, use \
     clear_text and then type_text. Use paste for what is on the clipboard. \
-    When you already know several taps on one screen (a keypad, a calculator, switches), send them together \
-    as tap's elements.
+    When you already know several taps on one screen (a keypad, a calculator, switches, one button several \
+    times), send them together as tap's elements, repeating a number to press it again.
 
     Work directly: open the app you need with open_app (no need to go to the Home Screen first) and take \
     the fewest steps that finish the job. If something is off screen, scroll. If a screen is still loading, wait.

@@ -4,7 +4,7 @@ import XCTest
 
 /// Sees and touches the phone through XCUITest.
 final class PhoneControl: PhoneDriver {
-    /// The chat app: our own id without the runner's suffix.
+    /// The chat app: this one on an iPhone, and in a simulator our id without the runner's suffix.
     static let chatID = (Bundle.main.bundleIdentifier ?? "")
         .replacingOccurrences(of: ".engine.xctrunner", with: "")
 
@@ -13,11 +13,16 @@ final class PhoneControl: PhoneDriver {
     private lazy var installed: [String: String] = Self.installedApps()
     private var lastOpened: String?
 
+    /// Apps installed after the setup script last ran are not in its list.
+    private static let unnamed = "I can't tell which app this is, so I can't type into it. "
+        + "If it's a new app, install auto-chat again from the Mac."
+
     var ownApp: String { Self.chatID }
 
     var chatIsFront: Bool { frontApp == Self.chatID }
 
     var frontApp: String? {
+        finishTap()
         // Should iOS stop listing processes, ask the chat whether it is in front.
         if activePIDs().isEmpty {
             return XCUIApplication(bundleIdentifier: Self.chatID).state == .runningForeground ? Self.chatID : nil
@@ -43,7 +48,7 @@ final class PhoneControl: PhoneDriver {
 
     private static let interactive: Set<XCUIElement.ElementType> = [
         .button, .cell, .link, .textField, .secureTextField, .textView, .searchField, .switch, .toggle,
-        .slider, .segmentedControl, .picker, .pickerWheel, .datePicker, .icon, .menuItem, .tab,
+        .slider, .segmentedControl, .picker, .pickerWheel, .datePicker, .icon, .menuItem, .tab, .key,
     ]
 
     private static let typeNames: [XCUIElement.ElementType: String] = [
@@ -52,6 +57,8 @@ final class PhoneControl: PhoneDriver {
         .staticText: "Text", .image: "Image", .icon: "Icon", .menuItem: "MenuItem", .tab: "Tab",
         .pickerWheel: "PickerWheel", .navigationBar: "NavigationBar", .alert: "Alert",
         .segmentedControl: "SegmentedControl",
+        // An app's own keypad (an iPhone's Calculator). The system keyboard is left out above.
+        .key: "Button",
     ]
 
     private func collect(_ node: XCUIElementSnapshot, into list: inout [ScreenElement], keyboardTop: inout Int?) {
@@ -134,6 +141,7 @@ final class PhoneControl: PhoneDriver {
 
     /// The name to show, the app to read (nil if it cannot be named) and its id.
     private func front() -> (name: String, app: XCUIApplication?, bundle: String?) {
+        finishTap()
         let pids = activePIDs()
         let home = Self.pid(of: springboard)
         var apps = pids.filter { $0 != home }
@@ -169,14 +177,19 @@ final class PhoneControl: PhoneDriver {
         return known.map { "\($0) (\(bundle))" } ?? bundle
     }
 
-    /// The phone's app list, when iOS still hands it out. Empty is fine.
+    /// The phone's app list: the one the setup script saved, plus whatever iOS still hands out.
     private static func installedApps() -> [String: String] {
+        var apps: [String: String] = [:]
+        let saved = URL.documentsDirectory.appendingPathComponent("apps.json")
+        if let data = try? Data(contentsOf: saved),
+           let listed = try? JSONDecoder().decode([String: String].self, from: data) {
+            apps = listed
+        }
         guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
               let workspace = type.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject,
               workspace.responds(to: NSSelectorFromString("allApplications")),
               let proxies = workspace.perform(NSSelectorFromString("allApplications"))?.takeUnretainedValue() as? [NSObject]
-        else { return [:] }
-        var apps: [String: String] = [:]
+        else { return apps }
         for proxy in proxies {
             guard proxy.responds(to: NSSelectorFromString("applicationIdentifier")),
                   proxy.responds(to: NSSelectorFromString("localizedName")),
@@ -187,7 +200,54 @@ final class PhoneControl: PhoneDriver {
         return apps
     }
 
+    #if targetEnvironment(simulator)
+    /// XCTest spends minutes failing to launch an app that isn't there, so look first.
+    private static func isMissing(_ bundle: String) -> Bool {
+        guard let type = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+              let workspace = type.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject
+        else { return false }
+        let selector = NSSelectorFromString("applicationIsInstalled:")
+        guard workspace.responds(to: selector) else { return false }
+        typealias Ask = @convention(c) (NSObject, Selector, NSString) -> Bool
+        return !unsafeBitCast(workspace.method(for: selector), to: Ask.self)(workspace, selector, bundle as NSString)
+    }
+    #endif
+
     // MARK: - Touching
+
+    /// The last tap, until it has been played and the app given time to answer.
+    private var unseen: (sent: Touch.Sent, points: [CGPoint], since: Date, before: Int)?
+
+    /// Long enough for a tap that opens another app to show that it has.
+    private static let answerTime: TimeInterval = 0.7
+
+    /// Sees the last tap through. Everything that looks or touches starts here.
+    private func finishTap() {
+        guard let tap = unseen else { return }
+        unseen = nil
+        // Refused, so nothing was pressed: press the slow way. Not long after, though,
+        // when what was aimed at may be gone.
+        if !tap.sent.wait(), Date().timeIntervalSince(tap.since) < 5 {
+            for spot in tap.points { point(spot.x, spot.y).tap() }
+            wait(seconds: 0.5)
+        }
+        let left = Self.answerTime - Date().timeIntervalSince(tap.since)
+        if left > 0 { wait(seconds: left) }
+        settle(atMost: tap.before)
+    }
+
+    /// Returns as soon as the touch is on its way.
+    private func press(_ points: [CGPoint]) {
+        finishTap()
+        let before = others()
+        if let sent = Touch.press(points, on: springboard) {
+            unseen = (sent, points, Date().addingTimeInterval(sent.last), before)
+        } else {
+            for spot in points { point(spot.x, spot.y).tap() }
+            wait(seconds: 0.5)
+            settle(atMost: before)
+        }
+    }
 
     private func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
         springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
@@ -197,6 +257,13 @@ final class PhoneControl: PhoneDriver {
         guard let bundle = AppCatalog.resolve(name, installed: installed) else {
             throw ModelError("I don't know an app called \(name). Try its bundle id, or open it from the Home Screen.")
         }
+        #if targetEnvironment(simulator)
+        if Self.isMissing(bundle) {
+            throw ModelError("\(name) is not on this simulated iPhone, which has only some of Apple's apps. "
+                + "Use Safari for it if the web will do, and otherwise say it isn't available here.")
+        }
+        #endif
+        finishTap()
         let app = XCUIApplication(bundleIdentifier: bundle)
         app.activate()
         lastOpened = bundle
@@ -206,11 +273,16 @@ final class PhoneControl: PhoneDriver {
     }
 
     func tap(x: Int, y: Int, long: Bool) {
-        let target = point(CGFloat(x), CGFloat(y))
+        guard long else { return press([CGPoint(x: x, y: y)]) }
+        finishTap()
         let before = others()
-        if long { target.press(forDuration: 0.9) } else { target.tap() }
+        point(CGFloat(x), CGFloat(y)).press(forDuration: 0.9)
         wait(seconds: 0.5)
         settle(atMost: before)
+    }
+
+    func tapKeys(_ points: [(x: Int, y: Int)]) {
+        press(points.map { CGPoint(x: $0.x, y: $0.y) })
     }
 
     /// How many apps are listed besides the Home Screen.
@@ -228,7 +300,7 @@ final class PhoneControl: PhoneDriver {
     }
 
     func type(_ text: String, submit: Bool) throws {
-        guard let app = front().app else { throw ModelError("I can't type into this app.") }
+        guard let app = front().app else { throw ModelError(Self.unnamed) }
         guard app.keyboards.firstMatch.waitForExistence(timeout: 1.5) else {
             throw ModelError("No keyboard is up. Tap the text field first.")
         }
@@ -239,6 +311,7 @@ final class PhoneControl: PhoneDriver {
     }
 
     func drag(_ points: [(x: Int, y: Int)], hold: Bool) {
+        finishTap()
         for (leg, (from, to)) in zip(points, points.dropFirst()).enumerated() {
             // Held still at the end, so a list does not fling and a slider stays put.
             point(CGFloat(from.x), CGFloat(from.y))
@@ -250,7 +323,7 @@ final class PhoneControl: PhoneDriver {
     }
 
     private func focusedField() throws -> (XCUIApplication, XCUIElement) {
-        guard let app = front().app else { throw ModelError("I can't type into this app.") }
+        guard let app = front().app else { throw ModelError(Self.unnamed) }
         let field = app.descendants(matching: .any)
             .matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
         guard field.waitForExistence(timeout: 1.5) else {
@@ -297,6 +370,7 @@ final class PhoneControl: PhoneDriver {
     }
 
     func scroll(_ direction: ScrollDirection) {
+        finishTap()
         let midX = size.width / 2, midY = size.height / 2
         let dx = size.width * 0.35, dy = size.height * 0.28
         // Seeing further down means dragging the content up.
@@ -314,6 +388,7 @@ final class PhoneControl: PhoneDriver {
     }
 
     func openURL(_ url: URL) throws {
+        finishTap()
         let before = others()
         XCUIDevice.shared.system.open(url)
         wait(seconds: 1.2)
@@ -321,6 +396,7 @@ final class PhoneControl: PhoneDriver {
     }
 
     func pressHome() {
+        finishTap()
         XCUIDevice.shared.press(.home)
         wait(seconds: 0.5)
         let deadline = Date().addingTimeInterval(1)
@@ -337,6 +413,12 @@ final class PhoneControl: PhoneDriver {
     }
 
     func returnToChat() {
+        finishTap()
+        // Activating the app this runs in, when it is already in front, is not for XCTest to do.
+        if Bundle.main.bundleIdentifier == Self.chatID, UIApplication.shared.applicationState == .active {
+            lastOpened = Self.chatID
+            return
+        }
         let chat = XCUIApplication(bundleIdentifier: Self.chatID)
         lastOpened = Self.chatID
         chat.activate()

@@ -1,32 +1,42 @@
 import Core
 import Foundation
 
-/// The app's side of the loopback link.
+/// The app's side of the link, to the engine on this iPhone or in a simulator on a Mac.
 struct EngineClient {
-    private static let channel = Channel(secret: Secret.value)
-    private static let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 4
-        return URLSession(configuration: configuration)
-    }()
+    let link: EngineLink
 
-    /// Sends a sealed request. Nil unless the answer was sealed by our engine,
+    static let phone = EngineClient(link: EngineLink(url: Wire.local, secret: Secret.value, remote: false))
+
+    /// Nil until the address can be read. With no code, the Mac is taken to be
+    /// the one this app was built on, which has the same secret.
+    static func mac(address: String, code: String) -> EngineClient? {
+        guard let url = EngineAddress.url(address) else { return nil }
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        return EngineClient(link: EngineLink(url: url, secret: code.isEmpty ? Secret.value : code, remote: true))
+    }
+
+    /// Nil unless the answer was sealed by our engine,
     /// so anything else holding the port counts as no engine at all.
     private func call(_ path: String, _ body: Data = Data()) async -> (status: Int, body: Data)? {
-        guard let sealed = try? Self.channel.seal(request: body, path: path) else { return nil }
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(Wire.port)\(path)")!)
-        request.httpMethod = "POST"
-        request.httpBody = sealed.data
-        guard let (data, response) = try? await Self.session.data(for: request),
-              let status = (response as? HTTPURLResponse)?.statusCode,
-              let answer = Self.channel.open(response: data, status: status, to: sealed.id) else { return nil }
-        return (status, answer)
+        if case let .answered(status, body) = await link.call(path, body) { return (status, body) }
+        return nil
     }
 
     func status(after: Int, boot: String) async -> EngineStatus? {
         guard let query = try? JSONEncoder().encode(StatusQuery(after: after, boot: boot)),
-              let reply = await call("/status", query) else { return nil }
+              let reply = await call(Wire.statusPath, query) else { return nil }
         return try? JSONDecoder().decode(EngineStatus.self, from: reply.body)
+    }
+
+    /// Why a Mac gives no status, for the person to act on. Nil when it does.
+    func macProblem() async -> String? {
+        guard let query = try? JSONEncoder().encode(StatusQuery(after: .max, boot: "")) else { return nil }
+        switch await link.call(Wire.statusPath, query) {
+        case .answered: return nil
+        case .refused: return "The Mac turned that down. Check the code, and that both run the same version of auto-chat."
+        case .unreachable:
+            return "Can't reach the Mac. Turn Tailscale on here and there, and run scripts/simulator.sh remote on the Mac."
+        }
     }
 
     /// False when the engine is busy or gone. The API key is in this request.

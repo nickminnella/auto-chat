@@ -62,6 +62,14 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(AppCatalog.resolve("com.example.thing"), "com.example.thing")
         XCTAssertEqual(AppCatalog.resolve("My Bank", installed: ["My Bank": "com.bank.app"]), "com.bank.app")
         XCTAssertNil(AppCatalog.resolve("zzz"))
+        let phone = ["Muse": "com.facebook.hatch", "Cash App": "cash.app", "Cashew": "cashew",
+                     "Booking.com": "booking", "Notesy": "notesy"]
+        XCTAssertEqual(AppCatalog.resolve("muse app", installed: phone), "com.facebook.hatch")
+        XCTAssertEqual(AppCatalog.resolve("Cash App", installed: phone), "cash.app")
+        XCTAssertEqual(AppCatalog.resolve("Booking.com", installed: phone), "booking")
+        // An installed app wins over a built-in one that only starts the same way.
+        XCTAssertEqual(AppCatalog.resolve("note", installed: phone), "notesy")
+        XCTAssertEqual(AppCatalog.resolve("notes", installed: phone), "com.apple.mobilenotes")
     }
 
     func testHTTPWaitsForTheWholeBody() {
@@ -115,6 +123,9 @@ private final class FakeDriver: PhoneDriver {
     func screen(withImage: Bool) -> ScreenState { reads += 1; onRead(); return state }
     func openApp(_ name: String) throws -> String { log.append("open \(name)"); return "Opened \(name)." }
     func tap(x: Int, y: Int, long: Bool) { log.append("tap \(x),\(y)") }
+    func tapKeys(_ points: [(x: Int, y: Int)]) {
+        log.append("keys " + points.map { "\($0.x),\($0.y)" }.joined(separator: " "))
+    }
     func type(_ text: String, submit: Bool) throws { log.append("type \(text) \(submit)") }
     func scroll(_ direction: ScrollDirection) { log.append("scroll \(direction)") }
     func openURL(_ url: URL) throws { log.append("url \(url)") }
@@ -402,6 +413,106 @@ final class AgentTests: XCTestCase {
             }
         }
         XCTAssertEqual(driver.log, ["tap 60,640", "tap 160,640"])
+    }
+
+    /// Elements 1 to 9 are the digits, three to a row; 10 is "OK" and 11 is "0". The rest are what a test adds.
+    private func numberPad(_ driver: FakeDriver, extra: [ScreenElement] = []) {
+        var keys = (0..<9).map {
+            ScreenElement(type: "Button", label: "\($0 + 1)", x: 20 + $0 % 3 * 100, y: 400 + $0 / 3 * 100, width: 80, height: 80)
+        }
+        keys.append(ScreenElement(type: "Button", label: "OK", x: 120, y: 700, width: 80, height: 80))
+        keys.append(ScreenElement(type: "Button", label: "0", x: 220, y: 700, width: 80, height: 80))
+        driver.state = ScreenState(app: "Calculator (com.apple.calculator)", width: 402, height: 874,
+                                   elements: keys + extra)
+    }
+
+    func testNumberPadKeysArePressedTogether() throws {
+        let (driver, sink) = try attempt([use("look", [:]), use("tap", ["elements": [1, 2, 9, 10]])]) { driver, _ in
+            numberPad(driver)
+        }
+        XCTAssertEqual(driver.log, ["keys 60,440 160,440 260,640", "tap 160,740"])
+        XCTAssertEqual(sink.events.filter { $0.0 == .action }.map(\.1).suffix(4),
+                       ["Tap “1”", "Tap “2”", "Tap “9”", "Tap “OK”"])
+    }
+
+    private func stopwatch(_ driver: FakeDriver, _ label: String = "Lap", extra: [ScreenElement] = []) {
+        driver.state = ScreenState(app: "Clock (com.apple.mobiletimer)", width: 402, height: 874,
+                                   elements: [ScreenElement(type: "Button", label: label, x: 20, y: 600, width: 80, height: 80)] + extra)
+    }
+
+    func testOneButtonPressedAgainAndAgainGoesTogether() throws {
+        // Once to see that it stays, then the rest at once.
+        let (driver, sink) = try attempt([use("look", [:]), use("tap", ["elements": [1, 1, 1, 1]])]) { driver, _ in
+            stopwatch(driver)
+        }
+        XCTAssertEqual(driver.log, ["tap 60,640", "keys 60,640 60,640 60,640"])
+        XCTAssertEqual(sink.events.filter { $0.0 == .action }.map(\.1).suffix(4), Array(repeating: "Tap “Lap”", count: 4))
+    }
+
+    func testAButtonThatChangesWhenPressedIsNotPressedAgain() throws {
+        let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 1, 1]])]) { driver, _ in
+            stopwatch(driver, "Start")
+            driver.onRead = { if driver.log.count == 1 { driver.state.elements[0].label = "Stop" } }
+        }
+        XCTAssertEqual(driver.log, ["tap 60,640"])
+    }
+
+    func testOneButtonIsPressedOneAtATimeWhereMoneyIs() throws {
+        let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 1, 1]])]) { driver, _ in
+            stopwatch(driver, "+", extra: [ScreenElement(type: "Text", label: "$12.00", x: 20, y: 100, width: 80, height: 40)])
+        }
+        XCTAssertEqual(driver.log, ["tap 60,640", "tap 60,640", "tap 60,640"])
+    }
+
+    func testAKeyAwayFromThePadDoesNotJoinARun() throws {
+        // A "+" in a toolbar opens something, whatever a "+" on the pad does.
+        let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 2, 12]])]) { driver, _ in
+            numberPad(driver, extra: [ScreenElement(type: "Button", label: "+", x: 340, y: 60, width: 40, height: 40)])
+        }
+        XCTAssertEqual(driver.log, ["keys 60,440 160,440", "tap 360,80"])
+    }
+
+    func testAGridOfNumbersWithoutAZeroIsNotAPad() throws {
+        // Levels to pick from, say: pressing one leaves the screen.
+        let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 2]])]) { driver, _ in
+            numberPad(driver)
+            driver.state.elements.removeLast()
+        }
+        XCTAssertEqual(driver.log, ["tap 60,440", "tap 160,440"])
+    }
+
+    func testNumbersThatAreNotAPadArePressedOneByOne() throws {
+        // Page numbers in a row: pressing one changes what the next would hit.
+        let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 2]])]) { driver, _ in
+            driver.state = ScreenState(app: "Safari (com.apple.mobilesafari)", width: 402, height: 874, elements: (0..<9).map {
+                ScreenElement(type: "Button", label: "\($0 + 1)", x: 10 + $0 * 40, y: 700, width: 30, height: 30)
+            })
+        }
+        XCTAssertEqual(driver.log, ["tap 25,715", "tap 65,715"])
+    }
+
+    func testKeysAreNotPressedTogetherWhereMoneyIs() throws {
+        let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 2]])]) { driver, _ in
+            numberPad(driver, extra: [ScreenElement(type: "Text", label: "$12.00", x: 20, y: 100, width: 80, height: 40)])
+        }
+        XCTAssertEqual(driver.log, ["tap 60,440", "tap 160,440"])
+    }
+
+    func testAPadCoveredSinceItWasSeenIsNotPressedBlindly() throws {
+        // Something lands on one of the two keys while the model is thinking.
+        for (covered, pressed) in [(100, ["tap 60,440"]), (0, [])] {
+            let (driver, _) = try attempt([use("look", [:]), use("tap", ["elements": [1, 2]])]) { driver, _ in
+                numberPad(driver)
+                var reads = 0
+                driver.onRead = {
+                    reads += 1
+                    if reads == 2 {
+                        driver.state.elements.append(ScreenElement(type: "Button", label: "Erase All", x: covered, y: 390, width: 120, height: 100))
+                    }
+                }
+            }
+            XCTAssertEqual(driver.log, pressed)
+        }
     }
 
     func testEveryTapInABatchIsChecked() throws {

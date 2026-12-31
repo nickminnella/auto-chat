@@ -94,7 +94,7 @@ struct ChatView: View {
                 .foregroundStyle(.white)
                 .frame(width: 68, height: 68)
                 .background(Theme.gradient, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            Text("What should I do on your iPhone?")
+            Text(model.onMac ? "What should I do on your Mac's iPhone?" : "What should I do on your iPhone?")
                 .font(.system(.largeTitle, design: .rounded, weight: .bold))
             VStack(spacing: 8) {
                 ForEach(Self.ideas, id: \.1) { icon, idea in
@@ -278,9 +278,9 @@ private struct EnginePill: View {
     private var title: String {
         if model.rearming { return "Re-arming" }
         switch model.engine {
-        case .offline: return "Start"
+        case .offline: return model.onMac ? "Connect" : "Start"
         case .starting: return "Starting"
-        case .ready: return "Ready"
+        case .ready: return model.onMac ? "Mac ready" : "Ready"
         case .busy, .asking: return "Busy"
         }
     }

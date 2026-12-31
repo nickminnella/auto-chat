@@ -18,8 +18,19 @@
 		<key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 		<key>CFBundleURLSchemes</key><array><string>autochat</string></array>
 	</dict></array>
-	<key>LSApplicationQueriesSchemes</key><array><string>localdevvpn</string><string>autochat-engine</string></array>
-	<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+	<key>LSApplicationQueriesSchemes</key><array><string>localdevvpn</string></array>
+	<!-- The engine runs in this app: it keeps working, and speaking, while another app is in front. -->
+	<key>UIBackgroundModes</key><array><string>continuous</string><string>audio</string></array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key><true/>
+		<!-- "My Mac" addresses only, set in Config/Local.xcconfig: lets auto-chat take the Mac's self-made certificate. -->
+		<key>NSExceptionDomains</key><dict>
+			<key>TAILNET_V4_ADDRESS</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+			<key>TAILNET_V6_ADDRESS</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+		</dict>
+		<!-- A Mac across a tailnet. Plain HTTP inside Tailscale's encryption, and sealed by us as well. -->
+	</dict>
 	<key>NSLocalNetworkUsageDescription</key><string>auto-chat talks to its own engine, and to this iPhone's debug service through LocalDevVPN.</string>
 	<key>NSMicrophoneUsageDescription</key><string>So you can tell auto-chat what to do by talking.</string>
 	<key>NSSpeechRecognitionUsageDescription</key><string>Turns what you say into a request.</string>

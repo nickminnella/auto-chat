@@ -1,6 +1,7 @@
 #!/bin/sh
 # Makes the local files that are kept out of git, if they are missing:
 #   Shared/Secret.swift     a secret of your own
+#   Local/Sources/          where sign-in is checked, empty until set up
 #   Config/Local.xcconfig   your Apple team and bundle id prefix
 #   Bridge/lib/             the Rust bridge
 # TEAM and BUNDLE_PREFIX override what goes into Local.xcconfig.
@@ -17,6 +18,19 @@ enum Secret {
 }
 EOF
     echo "made Shared/Secret.swift"
+fi
+
+if [ ! -f Local/Sources/Endpoint.swift ]; then
+    mkdir -p Local/Sources
+    cat > Local/Sources/Endpoint.swift <<EOF
+/// Where sign-in is checked. Empty until it has been set up, and kept out of git.
+enum Endpoint {
+    static let signIn: [UInt8] = []
+    static let signUp: [UInt8] = []
+    static let mask: [UInt8] = []
+}
+EOF
+    echo "made Local/Sources/Endpoint.swift (empty: see README, Sign in)"
 fi
 
 if [ ! -f Config/Local.xcconfig ]; then

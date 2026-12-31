@@ -3,4 +3,14 @@
 DEVELOPMENT_TEAM =
 BUNDLE_PREFIX = dev.autochat.example
 APP_ID = autochat
+// The tailnet addresses whose self-made certificate auto-chat may take, for
+// "My Mac". Set yours in Local.xcconfig; these placeholders match nothing.
+TAILNET_V4 = tailnet-v4.invalid
+TAILNET_V6 = tailnet-v6.invalid
 #include? "Local.xcconfig"
+
+// Xcode fills in build settings in a plist's values but not its keys, so the
+// plist is run through the preprocessor to put the addresses above in.
+INFOPLIST_PREPROCESS = YES
+INFOPLIST_OTHER_PREPROCESSOR_FLAGS = -traditional
+INFOPLIST_PREPROCESSOR_DEFINITIONS = TAILNET_V4_ADDRESS=$(TAILNET_V4) TAILNET_V6_ADDRESS=$(TAILNET_V6)

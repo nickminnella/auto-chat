@@ -5,6 +5,9 @@ scripts/local.env
 Bridge/lib/
 Bridge/target/
 
+# Local files 
+Local/
+
 # Never publish: keys, profiles and Apple's developer image
 pairing*.plist
 *.mobileprovision
