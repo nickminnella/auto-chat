@@ -8,6 +8,34 @@ public struct Line: Codable, Identifiable, Equatable {
     public init(id: String, kind: AgentEvent.Kind, text: String) { self.id = id; self.kind = kind; self.text = text }
 }
 
+extension Exchange {
+    /// What the engine reports for a task that was told to stop.
+    public static let stopped = "Stopped."
+
+    /// What was asked and answered, for the model to carry on from. A task that
+    /// was stopped is told with what it had done, as the next request may change it.
+    public static func list(_ lines: [Line]) -> [Exchange] {
+        var all: [Exchange] = [], asked: String?, done: [String] = []
+        for line in lines {
+            switch line.kind {
+            case .user: asked = line.text; done = []
+            case .action: done.append(line.text)
+            case .reply:
+                if let question = asked { all.append(Exchange(user: question, reply: line.text)) }
+                asked = nil
+            case .error:
+                if let question = asked, line.text == stopped {
+                    let so = done.isEmpty ? "Nothing had been done." : "Done so far: " + done.joined(separator: "; ") + "."
+                    all.append(Exchange(user: question, reply: "I was stopped before finishing. " + so))
+                }
+                asked = nil
+            case .note: break
+            }
+        }
+        return all
+    }
+}
+
 public struct Chat: Codable, Identifiable, Equatable {
     public var id = UUID().uuidString
     public var updated: Date

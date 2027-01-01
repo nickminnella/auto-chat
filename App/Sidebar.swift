@@ -26,23 +26,35 @@ struct Sidebar: View {
                 Spacer()
             } else {
                 List(model.chats.history) { chat in
-                    Button {
-                        model.openChat(chat.id)
-                        close()
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(chat.title).lineLimit(2)
-                            Text(chat.updated, format: .relative(presentation: .named))
-                                .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Button {
+                            model.openChat(chat.id)
+                            close()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(chat.title).lineLimit(2)
+                                Text(chat.updated, format: .relative(presentation: .named))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        // In sight, for anyone who doesn't think to swipe or hold.
+                        Menu {
+                            delete(chat)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Options for \(chat.title)")
                     }
-                    .buttonStyle(.plain)
                     .listRowBackground(chat.id == model.chats.currentID ? Theme.accent.opacity(0.16) : Color.clear)
-                    .swipeActions {
-                        Button("Delete", systemImage: "trash", role: .destructive) { model.deleteChat(chat.id) }
-                    }
+                    .swipeActions { delete(chat) }
+                    .contextMenu { delete(chat) }
                     // A running task keeps you on its chat.
                     .disabled(model.isWorking)
                 }
@@ -51,5 +63,9 @@ struct Sidebar: View {
             }
         }
         .background(Color(.secondarySystemBackground).ignoresSafeArea())
+    }
+
+    private func delete(_ chat: Chat) -> some View {
+        Button("Delete", systemImage: "trash", role: .destructive) { model.deleteChat(chat.id) }
     }
 }

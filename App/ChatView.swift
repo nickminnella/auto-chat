@@ -79,6 +79,9 @@ struct ChatView: View {
                 }
             }
             .sheet(isPresented: $showSettings) { SettingsView() }
+            // From the start too, or a view made after signing out leaves it muted.
+            .onChange(of: typing || showSettings, initial: true) { _, busy in model.muted = busy }
+            .onChange(of: model.liveMode) { _, live in if live, dictation.listening { dictation.stop() } }
             .alert(model.question?.paused == true ? "Paused" : "Allow this?",
                    isPresented: .constant(model.question != nil), presenting: model.question) { asked in
                 Button(asked.paused ? "Stop" : "Don't", role: .cancel) { Task { await model.answer(false, to: asked) } }
@@ -125,38 +128,22 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 8) {
-            if let notice = dictation.problem ?? model.notice {
+            if let notice = dictation.problem ?? model.voice.problem ?? model.notice {
                 HStack(alignment: .top) {
                     Label(notice, systemImage: "exclamationmark.circle").font(.footnote)
                     Spacer()
-                    Button("Dismiss", systemImage: "xmark") { model.notice = nil; dictation.problem = nil }
+                    Button("Dismiss", systemImage: "xmark") {
+                        model.notice = nil; model.voice.problem = nil; dictation.problem = nil
+                    }
                         .labelStyle(.iconOnly).font(.footnote)
                 }
                 .padding(10)
                 .background(.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 12))
             }
             HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    if dictation.listening {
-                        let heard = dictation.stop()
-                        Task { await model.send(heard) }
-                    } else {
-                        typing = false
-                        Task { await dictation.start() }
-                    }
-                } label: {
-                    Image(systemName: dictation.listening ? "waveform" : "mic.fill")
-                        .font(.title3)
-                        .symbolEffect(.variableColor, isActive: dictation.listening)
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .background(dictation.listening ? AnyShapeStyle(.red) : AnyShapeStyle(Theme.gradient), in: Circle())
-                }
-                .disabled(model.isWorking)
-                .accessibilityLabel(dictation.listening ? "Stop and send" : "Talk")
+                if model.liveMode { liveButton } else { talkButton }
 
-                TextField(dictation.listening ? "Listening…" : "Ask or tell…",
-                          text: dictation.listening ? .constant(dictation.text) : $draft, axis: .vertical)
+                TextField(prompt, text: spoken.map { .constant($0) } ?? $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .focused($typing)
                     .padding(.horizontal, 16)
@@ -165,12 +152,14 @@ struct ChatView: View {
 
                 if model.isWorking {
                     round("stop.fill", label: "Stop", color: .red) { Task { await model.stop() } }
-                } else if !draft.isEmpty {
+                }
+                // In live mode a running task can be typed to as well: it is replaced.
+                if !draft.isEmpty, model.liveMode || !model.isWorking {
                     round("arrow.up", label: "Send", color: Theme.accent) {
                         let text = draft
                         draft = ""
                         typing = false
-                        Task { await model.send(text) }
+                        Task { await model.follow(text) }
                     }
                 }
             }
@@ -178,6 +167,54 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+
+    /// Words being spoken, shown where typing would be.
+    private var spoken: String? {
+        if dictation.listening { return dictation.text }
+        return model.hearing.isEmpty ? nil : model.hearing
+    }
+
+    private var prompt: String {
+        if dictation.listening { return "Listening…" }
+        guard model.voice.running else { return "Ask or tell…" }
+        if model.voice.saying != nil { return "Talk to interrupt…" }
+        return model.isWorking ? "Say what to change, or “stop”" : "Listening…"
+    }
+
+    private var talkButton: some View {
+        micButton(dictation.listening ? "waveform" : "mic.fill", active: dictation.listening,
+                  label: dictation.listening ? "Stop and send" : "Talk") {
+            if dictation.listening {
+                let heard = dictation.stop()
+                Task { await model.send(heard) }
+            } else {
+                typing = false
+                Task { await dictation.start() }
+            }
+        }
+        .disabled(model.isWorking)
+    }
+
+    /// Live mode listens by itself; this pauses it and brings it back.
+    private var liveButton: some View {
+        micButton(model.voice.running ? "waveform" : "mic.slash.fill", active: model.voice.running,
+                  label: model.voice.running ? "Pause listening" : "Listen") {
+            typing = false
+            model.toggleListening()
+        }
+    }
+
+    private func micButton(_ symbol: String, active: Bool, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.title3)
+                .symbolEffect(.variableColor, isActive: active)
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(active ? AnyShapeStyle(.red) : AnyShapeStyle(Theme.gradient), in: Circle())
+        }
+        .accessibilityLabel(label)
     }
 
     private func round(_ symbol: String, label: String, color: Color, action: @escaping () -> Void) -> some View {

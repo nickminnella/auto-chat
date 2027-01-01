@@ -1,3 +1,4 @@
+import AVFoundation
 import Core
 import Observation
 import SwiftUI
@@ -57,6 +58,24 @@ final class AppModel {
     }
     var thinkHarder: Bool { didSet { defaults.set(thinkHarder, forKey: "thinkHarder") } }
     var speak: Bool { didSet { defaults.set(speak, forKey: "speak") } }
+    /// A spoken conversation: the microphone stays open and replies are read out.
+    var liveMode: Bool {
+        didSet {
+            defaults.set(liveMode, forKey: "liveMode")
+            listeningPaused = false
+            if liveMode { Task { await startLive() } } else { stopLive() }
+        }
+    }
+    let voice = LiveVoice()
+    /// What is being said to it now.
+    private(set) var hearing = ""
+    /// While they type or change settings, what is said is not for auto-chat.
+    var muted = false { didSet { if muted != oldValue { forgetHeard() } } }
+    private var talk = LiveTalk()
+    private var clock: Task<Void, Never>?
+    private var lastBusy = Date()
+    /// Nothing heard from this engine yet, so its events are not news to read out.
+    private var fresh = true
     /// Saved under the name of the switch it replaced, so that choice carries over.
     var askBeforeSending: Bool { didSet { defaults.set(askBeforeSending, forKey: "confirmRisky") } }
 
@@ -87,6 +106,16 @@ final class AppModel {
     private var missed = 0
     /// A task is on its way to the engine, which does not call itself busy yet.
     private(set) var sending = false
+    /// How often they have said stop, so that nothing said before it still happens.
+    private var stops = 0
+    /// Said while a task was being stopped to make way, and not yet sent.
+    private var waiting: [String] = []
+    /// The last question read out.
+    private var voiced = ""
+    /// A task being replaced stops without a word about it.
+    private var stopQuietly = false
+    /// They paused listening, and only they start it again.
+    private var listeningPaused = false
     /// Each engine's place in its events is kept apart, so switching repeats nothing.
     private var suffix: String { onMac ? ".mac" : "" }
     private var transcript: URL { Rearm.documents.appendingPathComponent("chats.json") }
@@ -98,6 +127,7 @@ final class AppModel {
         })
         thinkHarder = defaults.bool(forKey: "thinkHarder")
         speak = defaults.object(forKey: "speak") as? Bool ?? true
+        liveMode = defaults.bool(forKey: "liveMode")
         askBeforeSending = defaults.object(forKey: "confirmRisky") as? Bool ?? true
         onMac = defaults.bool(forKey: "onMac")
         macAddress = defaults.string(forKey: "macAddress") ?? ""
@@ -105,11 +135,20 @@ final class AppModel {
         UNUserNotificationCenter.current().delegate = Banners.shared
         connect()
         load()
+        voice.heard = { [weak self] in self?.heard($0) }
+        voice.finished = { [weak self] in
+            // Its own words may still be in the transcript, unless they have started on theirs.
+            guard let self, talk.heard.isEmpty else { return }
+            talk.forget()
+            voice.restart()
+        }
     }
 
     /// Points at the engine the settings ask for, forgetting what the last one was doing.
     private func connect() {
         client = onMac ? EngineClient.mac(address: macAddress, code: macCode) : .phone
+        fresh = true
+        forgetHeard()
         missed = 0
         engine = .offline
         partial = ""
@@ -145,6 +184,7 @@ final class AppModel {
 
     func startPolling() {
         endBackground()
+        Task { await startLive() }
         Rearm.securePairing()
         poller?.cancel()
         poller = Task {
@@ -163,6 +203,12 @@ final class AppModel {
     /// A task on the Mac carries on by itself, and nothing there can put a banner on this
     /// phone. iOS allows about half a minute more to watch for one after the app is left.
     func enterBackground() {
+        // A task that takes another app to the front is still talked to there.
+        // Leaving with nothing going on closes the microphone.
+        if voice.running {
+            if isWorking || sending { return }
+            stopLive()
+        }
         guard onMac, isWorking || sending else { return stopPolling() }
         background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.stopPolling() }
     }
@@ -197,6 +243,18 @@ final class AppModel {
             defaults.set(lastEvent, forKey: "lastEvent" + suffix)
             save()
         }
+        if voice.running, !fresh {
+            for event in new where event.kind == .reply || event.kind == .error {
+                if stopQuietly, event.text == Exchange.stopped { continue }
+                voice.say(event.text)
+            }
+            // Once each: a status sent before their answer arrived still has the question.
+            if let asked = status.question, voiced != "\(boot)-\(status.questionID)" {
+                voiced = "\(boot)-\(status.questionID)"
+                voice.say(status.paused ? "Paused. \(asked) You can also just tell me to." : "I need your OK. \(asked) Tap Allow, or tell me not to.")
+            }
+        }
+        fresh = false
         // The engine on this phone puts up its own banners.
         let away = onMac && !quietly && UIApplication.shared.applicationState != .active
         if away {
@@ -291,6 +349,7 @@ final class AppModel {
         do {
             user = try await Account.enter(username: username, password: password, creating: creating, at: url)
             Keychain.write(user, account: Keychain.user)
+            Task { await startLive() }
             return nil
         } catch {
             return (error as? Account.Problem)?.message ?? error.localizedDescription
@@ -298,6 +357,7 @@ final class AppModel {
     }
 
     func signOut() {
+        stopLive()
         user = ""
         Keychain.write("", account: Keychain.user)
     }
@@ -305,18 +365,13 @@ final class AppModel {
     // MARK: - Chat
 
     func request(for task: String) -> RunRequest {
-        var exchanges: [Exchange] = []
-        var asked: String?
-        for line in lines {
-            if line.kind == .user { asked = line.text }
-            if line.kind == .reply, let question = asked { exchanges.append(Exchange(user: question, reply: line.text)); asked = nil }
-        }
         let chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
         return RunRequest(task: task, provider: provider, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
                           model: chosen.isEmpty ? provider.defaultModel : chosen,
-                          // A Mac would say it out loud over there, to nobody.
-                          effort: thinkHarder ? "medium" : "low", speak: speak && !onMac, askBeforeSending: askBeforeSending,
-                          history: Array(exchanges.suffix(4)))
+                          // A Mac would say it out loud over there, to nobody. In live mode
+                          // it is read out here, where the microphone knows about it.
+                          effort: thinkHarder ? "medium" : "low", speak: speak && !onMac && !voice.running,
+                          askBeforeSending: askBeforeSending, history: Array(Exchange.list(lines).suffix(4)))
     }
 
     func send(_ text: String) async {
@@ -325,12 +380,16 @@ final class AppModel {
         guard !apiKey.isEmpty else { notice = "Add your \(provider.title) API key in Settings first."; return }
         notice = nil
         sending = true
+        let since = stops
+        stopQuietly = false
         defer { sending = false }
         // Settings can point elsewhere while this waits, and a task meant for one engine must not reach another.
         let target = client?.link
-        guard await startEngine(), client?.link === target else { return }
+        guard await startEngine(), client?.link === target, stops == since else { return }
         if await run(task) {
             engine = .busy
+            // Said while it was on its way, when there was nothing there to stop.
+            if stops != since { await client?.stop() }
         } else {
             notice = "The engine is busy or stopped answering."
         }
@@ -341,11 +400,129 @@ final class AppModel {
         await client?.run(request(for: task)) ?? false
     }
 
-    func stop() async { await client?.stop() }
+    /// They want it all to stop, what they said before included.
+    func stop() async {
+        stops += 1
+        waiting = []
+        await client?.stop()
+    }
 
     func answer(_ allow: Bool, to asked: Asked) async {
         question = nil
         await client?.approve(Verdict(question: asked.id, allow: allow))
+    }
+
+    // MARK: - Live mode
+
+    private var doing: LiveTalk.Doing {
+        switch engine {
+        case .asking: return question?.paused == true ? .paused : .asking
+        case .busy: return .working
+        default: return sending || !waiting.isEmpty ? .working : .idle
+        }
+    }
+
+    /// Opens the microphone, if live mode is on and the app is in front.
+    func startLive() async {
+        guard liveMode, !listeningPaused, !user.isEmpty,
+              UIApplication.shared.applicationState != .background else { return }
+        await voice.start()
+        guard voice.running, liveMode else { return voice.stop() }
+        lastBusy = Date()
+        clock?.cancel()
+        clock = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                tick()
+            }
+        }
+    }
+
+    /// The mic button.
+    func toggleListening() {
+        listeningPaused = voice.running
+        if voice.running { stopLive() } else { Task { await startLive() } }
+    }
+
+    func stopLive() {
+        clock?.cancel()
+        clock = nil
+        voice.stop()
+        forgetHeard()
+    }
+
+    private func forgetHeard() {
+        talk.forget()
+        hearing = ""
+        voice.restart()
+    }
+
+    private func heard(_ text: String) {
+        guard !muted else { return }
+        // Behind an app that is making sound, what is heard is as likely that sound.
+        let noisy = UIApplication.shared.applicationState == .background
+            && AVAudioSession.sharedInstance().isOtherAudioPlaying
+        act(talk.hear(text, at: Date(), saying: voice.saying, doing: doing, onlyStop: noisy))
+    }
+
+    private func tick() {
+        act(talk.tick(at: Date(), doing: doing))
+        // Behind another app, the microphone closes a minute after there is nothing left to follow up.
+        // Talk alone does not put it off, or a room with people in it never would.
+        if doing != .idle || voice.saying != nil { lastBusy = Date() }
+        let idle = Date().timeIntervalSince(lastBusy)
+        if UIApplication.shared.applicationState == .background, idle > (talk.heard.isEmpty ? 60 : 75) {
+            stopLive()
+            stopPolling()
+        }
+    }
+
+    private func act(_ moves: [LiveTalk.Move]) {
+        for move in moves {
+            switch move {
+            case .hush: voice.hush()
+            case .interrupt: Task { stopQuietly = true; await client?.stop() }
+            // What stops it going through is said, as they may not be looking.
+            case .send(let text): Task { await follow(text); if let notice { voice.say(notice) } }
+            case .stop: Task { stopQuietly = false; await stop() }
+            case .answer(let yes): if let question { Task { await answer(yes, to: question) } }
+            case .tapToAllow: voice.say("To allow that, tap Allow.")
+            case .stillPaused: voice.say("Still paused. Tell me to carry on, or to stop.")
+            case .restart: voice.restart()
+            }
+        }
+        hearing = talk.heard
+    }
+
+    /// A request that may come while a task runs: that one is stopped, and this
+    /// is the next, which is told what it had done.
+    func follow(_ text: String) async {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return }
+        if !isWorking, !sending, waiting.isEmpty { return await send(words) }
+        notice = nil
+        stopQuietly = true
+        waiting.append(words)
+        let since = stops, mine = waiting.count
+        // A step under way, such as a wait, is finished first.
+        for _ in 0..<60 {
+            // Said more since, or said stop: that call takes it from here.
+            guard stops == since, waiting.count == mine else { return }
+            await refresh(quietly: true)
+            if !sending {
+                guard stops == since, waiting.count == mine else { return }
+                if !isWorking {
+                    let all = waiting.joined(separator: ". ")
+                    waiting = []
+                    return await send(all)
+                }
+                // Again each time: one sent before the task arrived found nothing to stop.
+                await client?.stop()
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        waiting = []
+        notice = "Couldn't pass that on: “\(words)”"
     }
 
     func newChat() {

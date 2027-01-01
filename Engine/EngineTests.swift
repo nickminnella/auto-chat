@@ -54,7 +54,7 @@ final class AutoEngine: XCTestCase, UNUserNotificationCenterDelegate, AgentSink 
         do {
             spoken = try Agent(model: client, driver: driver, sink: self).run(request)
         } catch is CancellationError {
-            emit(.error, "Stopped.")
+            emit(.error, Exchange.stopped)
             spoken = ""
         } catch {
             spoken = error.localizedDescription
@@ -167,13 +167,18 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable { 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { release() }
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { release() }
 
+    /// On a phone this shares the app's audio session. While the app has the
+    /// microphone open (live mode), it reads replies itself and the session is its.
+    private var appIsListening: Bool { AVAudioSession.sharedInstance().category == .playAndRecord }
+
     private func release() {
-        if !synthesizer.isSpeaking {
+        if !synthesizer.isSpeaking, !appIsListening {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
     func say(_ text: String) {
+        guard !appIsListening else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? session.setActive(true)

@@ -100,6 +100,12 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Live mode", isOn: $model.liveMode)
+                } footer: {
+                    Text("Talk back and forth, hands free. Say what you want. Talking while a task runs stops it and does what you said instead, and “stop” just ends it. Replies are read out. The microphone stays open while a task is in another app and for a minute after, so what is said nearby can stop or redirect it. Paying and deleting still need a tap.")
+                }
+
+                Section {
                     Toggle("Speak replies", isOn: $model.speak)
                     Toggle("Ask before sending", isOn: $model.askBeforeSending)
                 } footer: {
