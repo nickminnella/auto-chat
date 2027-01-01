@@ -1,5 +1,6 @@
 // Gives a task to the engine in the simulator and follows it from Terminal.
 // Built by scripts/simulator.sh together with Core and Shared/Secret.swift.
+// AUTOCHAT_IPHONE=1 gives it to the real iPhone instead.
 // AUTOCHAT_HOST reaches an engine on another Mac (see `simulator.sh remote`),
 // and AUTOCHAT_CODE is the code that Mac printed.
 import Foundation
@@ -60,7 +61,9 @@ struct Ask {
 
         let request = RunRequest(task: task, provider: provider, apiKey: key,
                                  model: environment["AUTOCHAT_MODEL"] ?? provider.defaultModel,
-                                 speak: false, baseURL: environment["AUTOCHAT_BASE_URL"])
+                                 speak: false, baseURL: environment["AUTOCHAT_BASE_URL"],
+                                 // The simulator, unless the real iPhone is asked for by name.
+                                 background: environment["AUTOCHAT_IPHONE"] == nil)
         var last = seen.events.last?.id ?? 0
         guard let body = try? JSONEncoder().encode(request), await call("/run", body)?.status == 200 else {
             fail("The engine is busy with another task.")

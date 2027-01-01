@@ -1,0 +1,8 @@
+# A stand-in for the crates.io crate of the same name, which was not in the local
+# registry when this was written. Outside a browser the real one is std::time. To
+# use it, delete this folder and its [patch] line in ../../Cargo.toml.
+[package]
+name = "web-time"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"

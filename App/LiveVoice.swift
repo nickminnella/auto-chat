@@ -1,4 +1,5 @@
 import AVFoundation
+import Core
 import Observation
 import Speech
 
@@ -15,12 +16,19 @@ final class LiveVoice: NSObject, AVSpeechSynthesizerDelegate {
     /// It has finished reading out, without being cut off.
     var finished: () -> Void = {}
 
-    private var recognizer = SFSpeechRecognizer()
+    /// Never let go once made: that waits on the speech service, and freezes the app if it is failing.
+    private let usual = SFSpeechRecognizer()
+    private var kept: [String: SFSpeechRecognizer] = [:]
+    @ObservationIgnored private lazy var recognizer: SFSpeechRecognizer? = self.usual
     /// Asked once: asking waits on the speech service, which holds up the app if it is failing.
     private var onDevice = false
     /// Recognitions in a row that the speech service died on.
     private var failures = 0
     private var switched = false
+    /// What is still to try if recognition keeps dying: other kinds of English, and on
+    /// the phone before Apple's servers, so that what is said stays here if it can.
+    private var others = LiveVoice.otherEnglish
+    private static let otherEnglish = [("en-GB", true), ("en-GB", false), ("en-AU", false), ("en-IN", false)]
     private let audio = AVAudioEngine()
     private let synthesizer = AVSpeechSynthesizer()
     private let ear = Ear()
@@ -61,12 +69,16 @@ final class LiveVoice: NSObject, AVSpeechSynthesizerDelegate {
             SFSpeechRecognizer.requestAuthorization { done.resume(returning: $0 == .authorized) }
         }
         let microphone = await AVAudioApplication.requestRecordPermission()
+        // A backup that needs the network is no use without it: back to the usual one.
+        if switched, recognizer?.isAvailable != true { startOver() }
         guard speech, microphone, let recognizer, recognizer.isAvailable else {
             problem = "Allow Microphone and Speech Recognition for auto-chat in Settings to use live mode."
             return
         }
         failures = 0
         if !switched { onDevice = recognizer.supportsOnDeviceRecognition }
+        // Said each time, for as long as what is said keeps going to Apple.
+        if switched, !onDevice { problem = Self.goesToApple }
         do {
             try open()
         } catch {
@@ -152,35 +164,55 @@ final class LiveVoice: NSObject, AVSpeechSynthesizerDelegate {
 
     private func recognised(_ text: String?, over: Bool, error: Int?, turn mine: Int) {
         guard running, mine == turn else { return }
-        if let text, !text.isEmpty, cancelsEcho || saying == nil { heard(text) }
+        if let text, !text.isEmpty {
+            // It is alive: deaths either side of this are not in a row.
+            failures = 0
+            if cancelsEcho || saying == nil { heard(text) }
+        }
         guard over, mine == turn else { return }
         // 1101 and 1107: the speech service died, as it does when iOS's own model
         // for a language is broken. Retrying for ever only keeps it crashing.
         failures = error == 1101 || error == 1107 ? failures + 1 : 0
-        if failures >= 2, !switchRecognizer() {
-            problem = "Speech recognition keeps failing. In Settings > General > Keyboard, turn Dictation off and on again."
-            return stop()
-        }
         // It gives up after a silence. One that fails at once is not retried in a spin.
-        let wait = Date().timeIntervalSince(restarted) < 1 ? 2.0 : 0.1
+        var wait = Date().timeIntervalSince(restarted) < 1 ? 2.0 : 0.1
+        if failures >= 2 {
+            guard switchRecognizer() else {
+                // It can come right again by itself, so the next try starts from the top.
+                startOver()
+                problem = "Speech recognition keeps failing. Try again in a minute. If it goes on, turn Dictation off and on in Settings > General > Keyboard."
+                return stop()
+            }
+            // The speech service needs a moment after dying, or the next one dies with it.
+            wait = 3
+        }
         Task {
             try? await Task.sleep(for: .seconds(wait))
             if mine == turn { restart() }
         }
     }
 
-    /// Another kind of English is recognised by Apple's servers, which leaves the
-    /// broken model alone. It is tried again the next time the app is opened.
+    private static let goesToApple = "This iPhone's speech recognition is failing, so what you say goes to Apple to be recognised. "
+        + "To fix it, turn Dictation off and on in Settings > General > Keyboard."
+
+    private func startOver() {
+        recognizer = usual
+        others = Self.otherEnglish
+        switched = false
+    }
+
     private func switchRecognizer() -> Bool {
-        guard !switched, let mine = recognizer?.locale.identifier, mine.hasPrefix("en") else { return false }
-        for id in ["en-GB", "en-AU", "en-IN"] where !mine.replacingOccurrences(of: "_", with: "-").hasPrefix(id) {
-            guard let other = SFSpeechRecognizer(locale: Locale(identifier: id)), other.isAvailable else { continue }
+        guard recognizer?.locale.identifier.hasPrefix("en") == true else { return false }
+        while !others.isEmpty {
+            let (id, local) = others.removeFirst()
+            guard let other = kept[id] ?? SFSpeechRecognizer(locale: Locale(identifier: id)) else { continue }
+            // Kept before it is judged, so that one turned down isn't let go either.
+            kept[id] = other
+            guard other.isAvailable, !local || other.supportsOnDeviceRecognition else { continue }
             recognizer = other
-            onDevice = false
+            onDevice = local
             switched = true
             failures = 0
-            problem = "This iPhone's speech recognition is failing, so what you say goes to Apple to be recognised. "
-                + "To fix it, turn Dictation off and on in Settings > General > Keyboard."
+            if !local { problem = Self.goesToApple }
             return true
         }
         return false
@@ -189,9 +221,7 @@ final class LiveVoice: NSObject, AVSpeechSynthesizerDelegate {
     func say(_ text: String) {
         guard running, !text.isEmpty else { return }
         saying = saying.map { $0 + " " + text } ?? text
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.prefersAssistiveTechnologySettings = true
-        synthesizer.speak(utterance)
+        synthesizer.speak(Speaking.utterance(text))
     }
 
     func hush() {
@@ -223,4 +253,93 @@ private final class Ear: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         request?.append(buffer)
     }
+}
+
+/// How replies sound. Left to itself iOS reads with its basic voice, whatever better one is installed.
+enum Speaking {
+    /// The voice they picked, by identifier. Empty for the best one installed.
+    static let key = "voice"
+
+    static var voices: [Voice] {
+        let language = AVSpeechSynthesisVoice.currentLanguageCode()
+        let installed = AVSpeechSynthesisVoice.speechVoices().map {
+            Voice(id: $0.identifier, name: $0.name, language: $0.language, quality: $0.quality.rawValue,
+                  novelty: $0.voiceTraits.contains(.isNoveltyVoice))
+        }
+        return Voices.suitable(installed, language: language,
+                               usual: AVSpeechSynthesisVoice(language: language)?.identifier)
+    }
+
+    static func utterance(_ text: String) -> AVSpeechUtterance {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.prefersAssistiveTechnologySettings = true
+        let picked = UserDefaults.standard.string(forKey: key).flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+        utterance.voice = picked ?? voices.first.flatMap { AVSpeechSynthesisVoice(identifier: $0.id) }
+        return utterance
+    }
+}
+
+/// Keeps the app running after it is left while a task is under way, so the answer is still read
+/// out and the banner still comes. iOS suspends an app half a minute after it is left, but leaves
+/// one that is playing sound, silence included, running.
+@MainActor final class Standby {
+    private var player: AVAudioPlayer?
+    private var until = Date.distantPast
+
+    var running: Bool { player != nil }
+    /// A task still going after this long is not worth the battery.
+    var expired: Bool { Date() > until }
+
+    /// False if it couldn't, and only iOS's half a minute is left.
+    func start() -> Bool {
+        until = Date().addingTimeInterval(15 * 60)
+        if player != nil { return true }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            // Mixed with whatever else plays: nothing of theirs is stopped or turned down.
+            try session.setCategory(.playback, options: .mixWithOthers)
+            try session.setActive(true)
+            let silent = try AVAudioPlayer(data: Self.second)
+            silent.numberOfLoops = -1
+            guard silent.play() else { return false }
+            player = silent
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// While a reply is read, other sound is turned down.
+    func turnOthersDown() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, options: .duckOthers)
+    }
+
+    /// A reply half read is finished before the sound is given back.
+    func stop(after speaker: AVSpeechSynthesizer) {
+        guard player != nil else { return }
+        player?.stop()
+        player = nil
+        Task {
+            while speaker.isSpeaking { try? await Task.sleep(for: .milliseconds(300)) }
+            let session = AVAudioSession.sharedInstance()
+            // Unless it has started again, or live mode has taken the session over.
+            guard player == nil, session.category == .playback else { return }
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session.setCategory(.soloAmbient)
+        }
+    }
+
+    /// A second of nothing, as a WAV file: 8000 samples of 16 bits, all zero.
+    private static let second: Data = {
+        var file = Data()
+        func text(_ value: String) { file.append(contentsOf: value.utf8) }
+        func number<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { file.append(contentsOf: $0) } }
+        let samples: UInt32 = 16_000
+        text("RIFF"); number(36 + samples); text("WAVEfmt ")
+        number(UInt32(16)); number(UInt16(1)); number(UInt16(1))
+        number(UInt32(8000)); number(UInt32(16_000)); number(UInt16(2)); number(UInt16(16))
+        text("data"); number(samples)
+        file.append(Data(count: Int(samples)))
+        return file
+    }()
 }

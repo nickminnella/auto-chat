@@ -1,13 +1,14 @@
+import AVFoundation
 import Core
 import SwiftUI
-import UIKit
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var tunnel: Bool?
-    @State private var armResult: String?
     @State private var macResult: String?
+    @AppStorage(Speaking.key) private var voice = ""
+    @State private var voices: [Voice] = []
+    @State private var sampler = AVSpeechSynthesizer()
 
     var body: some View {
         @Bindable var model = model
@@ -23,14 +24,29 @@ struct SettingsView: View {
                         .disabled(model.isWorking || model.sending)
                 }
 
-                Section {
-                    Picker("Run tasks on", selection: $model.onMac) {
-                        Text("This iPhone").tag(false)
-                        Text("My Mac").tag(true)
+                // A simulator is on the Mac already, so there is nothing to fill in.
+                if !AppModel.simulated {
+                    Section {
+                        Picker("Run tasks on", selection: $model.onMac) {
+                            Text("This iPhone").tag(false)
+                            Text("In the background").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    } header: {
+                        Text("Run tasks on")
+                    } footer: {
+                        if model.onMac {
+                            Text("Your Mac does the task on a simulated iPhone, so this screen is left alone. It has Apple's apps only, none of your apps, accounts or data.")
+                        } else if model.macHasIPhone == false {
+                            Text("Your Mac can't operate this iPhone yet. Unlock it, plug it in or pair it once (see the README), and run sh scripts/simulator.sh remote again.")
+                        } else {
+                            Text("Your Mac operates this iPhone, in your own apps, over Tailscale. No cable is needed once it is paired: keep the iPhone unlocked and on Wi-Fi. Needs iOS 27 or later.")
+                        }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    if model.onMac {
+                    .disabled(model.isWorking || model.sending)
+
+                    Section {
                         TextField("Mac's Tailscale IP address", text: $model.macAddress)
                             .keyboardType(.URL)
                             .autocorrectionDisabled()
@@ -41,18 +57,16 @@ struct SettingsView: View {
                         row("Mac", model.engine == .offline ? "Not connected" : "Connected", ok: model.engine != .offline)
                         Button("Test connection") {
                             macResult = nil
-                            Task { macResult = await model.startEngine() ? "Connected." : model.notice }
+                            Task { macResult = await model.findEngine() ? "Connected." : model.notice }
                         }
                         if let macResult { Text(macResult).font(.footnote).foregroundStyle(.secondary) }
+                    } header: {
+                        Text("Your Mac")
+                    } footer: {
+                        Text("On the Mac, run sh scripts/simulator.sh remote. Banners stop about half a minute after you leave auto-chat.")
                     }
-                } header: {
-                    Text("Run tasks on")
-                } footer: {
-                    if model.onMac {
-                        Text("On the Mac, run sh scripts/simulator.sh remote. Tasks run on a simulated iPhone there, so this screen is left alone. It has Apple's apps only, none of your apps, accounts or data. Replies aren't spoken, and banners stop about half a minute after you leave auto-chat.")
-                    }
+                    .disabled(model.isWorking || model.sending)
                 }
-                .disabled(model.isWorking || model.sending)
 
                 Section("Provider") {
                     Picker("Provider", selection: $model.provider) {
@@ -107,52 +121,27 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("Speak replies", isOn: $model.speak)
+                    Picker("Voice", selection: $voice) {
+                        Text("Best installed").tag("")
+                        ForEach(voices, id: \.id) { found in
+                            Text(found.name + (found.quality == 3 ? " (Premium)" : found.quality == 2 ? " (Enhanced)" : " (basic)"))
+                                .tag(found.id)
+                        }
+                    }
+                    Button("Play a sample") {
+                        sampler.stopSpeaking(at: .immediate)
+                        sampler.speak(Speaking.utterance("This is how I sound when I read you a reply."))
+                    }
                     Toggle("Ask before sending", isOn: $model.askBeforeSending)
                 } footer: {
-                    Text("Paying and deleting always ask. With this off, messages, posts, searches and web links go without asking, so a web page could trick auto-chat into sending out what is on screen. Replies use the voice from Settings ▸ Accessibility.")
+                    Text("Paying and deleting always ask. With this off, messages, posts, searches and web links go without asking, so a web page could trick auto-chat into sending out what is on screen. For a natural voice, download an Enhanced or Premium one in Settings ▸ Accessibility ▸ Read & Speak ▸ Voices.")
                 }
 
-                // The rest is about the engine on this iPhone.
-                if !model.onMac {
-                    Section {
-                        row("Engine", model.engine == .offline ? "Off" : "Running", ok: model.engine != .offline)
-                        if model.engine == .offline {
-                            Button("Start engine") { dismiss(); Task { await model.startEngine() } }
-                        } else {
-                            Button("Stop engine", role: .destructive) { Task { await model.quitEngine() } }
-                        }
-                    } header: {
-                        Text("Engine")
-                    }
-
-                    Section {
-                        row("Pairing file", Rearm.hasPairing ? "Added" : "Missing", ok: Rearm.hasPairing)
-                        row("Developer image", Rearm.hasImage ? "Added" : "Missing", ok: Rearm.hasImage)
-                        row("LocalDevVPN", tunnel == nil ? "Checking" : tunnel! ? "Connected" : "Not connected", ok: tunnel == true)
-                        if tunnel == false {
-                            Button("Connect LocalDevVPN") { connectVPN() }
-                        }
-                        Button(model.rearming ? "Re-arming…" : "Re-arm now") {
-                            Task { armResult = await model.rearm() ?? "Armed. The engine can start." }
-                        }
-                        .disabled(model.rearming || !Rearm.isSetUp)
-                        if let armResult { Text(armResult).font(.footnote).foregroundStyle(.secondary) }
-                    } header: {
-                        Text("After a restart")
-                    } footer: {
-                        Text("A restart removes Apple's developer image. Connect LocalDevVPN, then tap Start. No Mac needed.")
-                    }
-                }
             }
+            .onAppear { voices = Speaking.voices }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .task {
-                while !Task.isCancelled {
-                    tunnel = await Rearm.tunnelIsUp()
-                    try? await Task.sleep(for: .seconds(3))
-                }
-            }
         }
     }
 
@@ -160,15 +149,6 @@ struct SettingsView: View {
         LabeledContent(title) {
             Label(value, systemImage: ok ? "checkmark.circle.fill" : "circle.dashed")
                 .foregroundStyle(ok ? .green : .secondary)
-        }
-    }
-
-    /// Opens LocalDevVPN, which connects and comes back; the App Store if it isn't installed.
-    private func connectVPN() {
-        UIApplication.shared.open(URL(string: "localdevvpn://enable?scheme=autochat")!) { opened in
-            if !opened {
-                UIApplication.shared.open(URL(string: "https://apps.apple.com/app/localdevvpn/id6755608044")!)
-            }
         }
     }
 }

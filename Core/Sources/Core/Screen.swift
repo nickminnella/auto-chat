@@ -71,7 +71,7 @@ public struct ScreenState: Equatable {
             }.map(name)
         }
         func page(_ screen: ScreenState) -> [String] {
-            screen.elements.filter { $0.type == "NavigationBar" || $0.type == "Alert" }.map { $0.type + $0.label }
+            screen.elements.filter { $0.type == "NavigationBar" || $0.type == "Heading" || $0.type == "Alert" }.map { $0.type + $0.label }
         }
         let now = there(self), then = there(before)
         return app == before.app && page(self) == page(before) && now.contains(name(element)) && now.allSatisfy(then.contains)

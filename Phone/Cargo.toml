@@ -1,0 +1,22 @@
+[package]
+name = "phone"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+idevice = { version = "0.1.69", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "rsd", "tcp", "remote_pairing", "core_device", "display_stream", "dvt", "mobile_image_mounter", "tss", "cryptexd"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "signal"] }
+plist = "1"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+strip = "debuginfo"
+
+# These two were not in the local registry; see each folder under shim/.
+[patch.crates-io]
+ns-keyed-archive = { path = "shim/ns-keyed-archive" }
+web-time = { path = "shim/web-time" }
+
+[workspace]
+members = ["shim/ns-keyed-archive"]

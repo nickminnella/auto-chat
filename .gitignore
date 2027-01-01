@@ -1,9 +1,11 @@
 # Made on your own machine by scripts/prepare.sh
 Shared/Secret.swift
+Mac/Sources/autochat-engine/Secret.swift
 Config/Local.xcconfig
 scripts/local.env
-Bridge/lib/
-Bridge/target/
+Mac/.build/
+Phone/target/
+Sim/target/
 
 # Local files 
 Local/

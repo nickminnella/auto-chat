@@ -1,7 +1,8 @@
-import XCTest
+import Foundation
+import Testing
 @testable import Core
 
-final class AccountTests: XCTestCase {
+@Suite(.serialized) final class AccountTests {
     private let url = URL(string: "https://accounts.example.invalid/in?key=k")!
 
     private func transport(_ status: Int, _ body: String, sent: Sent? = nil) -> Account.Transport {
@@ -21,36 +22,36 @@ final class AccountTests: XCTestCase {
         } catch { return error as? Account.Problem }
     }
 
-    func testUsernamesAreLowercasedAndTrimmed() {
-        XCTAssertEqual(Account.username("  Sam.M_1 "), "sam.m_1")
+    @Test func testUsernamesAreLowercasedAndTrimmed() {
+        #expect(Account.username("  Sam.M_1 ") == "sam.m_1")
     }
 
-    func testUsernamesThatCannotBeAnAddressAreRefused() {
+    @Test func testUsernamesThatCannotBeAnAddressAreRefused() {
         for bad in ["", "ab", ".sam", "sam.", "sa..am", "sa am", "sam@x.com", "ñam", String(repeating: "a", count: 31)] {
-            XCTAssertNil(Account.username(bad), bad)
+            #expect(Account.username(bad) == nil, "\(bad)")
         }
     }
 
-    func testSendsOnlyTheNameAndPassword() async throws {
+    @Test func testSendsOnlyTheNameAndPassword() async throws {
         let sent = Sent()
         let name = try await Account.enter(username: "Sam", password: "long enough", creating: false,
                                            at: url, transport: transport(200, #"{"idToken":"t"}"#, sent: sent))
-        XCTAssertEqual(name, "sam")
-        XCTAssertEqual(sent.request?.url, url)
-        XCTAssertEqual(sent.request?.httpMethod, "POST")
-        let body = try XCTUnwrap(sent.request?.httpBody)
-        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(fields.keys.sorted(), ["email", "password", "returnSecureToken"])
-        XCTAssertEqual(fields["email"] as? String, "sam@users.example.com")
+        #expect(name == "sam")
+        #expect(sent.request?.url == url)
+        #expect(sent.request?.httpMethod == "POST")
+        let body = try #require(sent.request?.httpBody)
+        let fields = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(fields.keys.sorted() == ["email", "password", "returnSecureToken"])
+        #expect((fields["email"] as? String) == "sam@users.example.com")
     }
 
-    func testAnAnswerWithoutATokenSignsNobodyIn() async {
+    @Test func testAnAnswerWithoutATokenSignsNobodyIn() async {
         // A captive portal answers 200 to anything.
         let found = await problem(200, "<html>Welcome to the hotel</html>")
-        XCTAssertEqual(found, .unreachable)
+        #expect(found == .unreachable)
     }
 
-    func testServiceErrorsBecomeProblemsAPersonCanActOn() async {
+    @Test func testServiceErrorsBecomeProblemsAPersonCanActOn() async {
         let cases: [(String, Account.Problem)] = [
             ("INVALID_LOGIN_CREDENTIALS", .wrong), ("EMAIL_NOT_FOUND", .wrong), ("INVALID_PASSWORD", .wrong),
             ("EMAIL_EXISTS", .taken), ("USER_DISABLED", .disabled),
@@ -62,19 +63,19 @@ final class AccountTests: XCTestCase {
         ]
         for (message, expected) in cases {
             let found = await problem(400, #"{"error":{"code":400,"message":"\#(message)"}}"#)
-            XCTAssertEqual(found, expected, message)
+            #expect(found == expected, "\(message)")
         }
     }
 
-    func testNoNetworkIsUnreachable() async {
+    @Test func testNoNetworkIsUnreachable() async {
         do {
             _ = try await Account.enter(username: "sam", password: "long enough", creating: false,
                                         at: url, transport: { _ in throw URLError(.notConnectedToInternet) })
-            XCTFail("signed in with no network")
-        } catch { XCTAssertEqual(error as? Account.Problem, .unreachable) }
+            Issue.record("signed in with no network")
+        } catch { #expect((error as? Account.Problem) == .unreachable) }
     }
 
-    func testBadInputIsNeverSent() async {
+    @Test func testBadInputIsNeverSent() async {
         for (name, password, creating, expected) in [
             ("n", "long enough", false, Account.Problem.username),
             ("sam", "", false, .wrong),
@@ -84,33 +85,33 @@ final class AccountTests: XCTestCase {
             do {
                 _ = try await Account.enter(username: name, password: password, creating: creating,
                                             at: url, transport: transport(200, #"{"idToken":"t"}"#, sent: sent))
-                XCTFail("\(name) \(password) was accepted")
-            } catch { XCTAssertEqual(error as? Account.Problem, expected) }
-            XCTAssertNil(sent.request)
+                Issue.record("\(name) \(password) was accepted")
+            } catch { #expect((error as? Account.Problem) == expected) }
+            #expect(sent.request == nil)
         }
     }
 
-    func testSigningInDoesNotHoldAnOldPasswordToTodaysLength() async throws {
+    @Test func testSigningInDoesNotHoldAnOldPasswordToTodaysLength() async throws {
         _ = try await Account.enter(username: "sam", password: "short12", creating: false,
                                     at: url, transport: transport(200, #"{"idToken":"t"}"#))
     }
 
-    func testThePasswordIsNeverSentInTheClear() async {
+    @Test func testThePasswordIsNeverSentInTheClear() async {
         let sent = Sent()
         do {
             _ = try await Account.enter(username: "sam", password: "long enough", creating: false,
                                         at: URL(string: "http://accounts.example.invalid/in")!,
                                         transport: transport(200, #"{"idToken":"t"}"#, sent: sent))
-            XCTFail("sent over plain http")
-        } catch { XCTAssertEqual(error as? Account.Problem, .notSetUp) }
-        XCTAssertNil(sent.request)
+            Issue.record("sent over plain http")
+        } catch { #expect((error as? Account.Problem) == .notSetUp) }
+        #expect(sent.request == nil)
     }
 
-    func testRevealsAHiddenAddress() {
+    @Test func testRevealsAHiddenAddress() {
         let mask: [UInt8] = [7, 200, 31]
         let hidden = Array("https://a.example.invalid/x".utf8).enumerated().map { $0.element ^ mask[$0.offset % mask.count] }
-        XCTAssertEqual(Account.reveal(hidden, mask)?.absoluteString, "https://a.example.invalid/x")
-        XCTAssertNil(Account.reveal([], []))
-        XCTAssertNil(Account.reveal(hidden, []))
+        #expect(Account.reveal(hidden, mask)?.absoluteString == "https://a.example.invalid/x")
+        #expect(Account.reveal([], []) == nil)
+        #expect(Account.reveal(hidden, []) == nil)
     }
 }

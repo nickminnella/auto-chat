@@ -1,8 +1,9 @@
-import XCTest
+import Foundation
+import Testing
 @testable import Core
 
 /// What is heard goes in, what to do about it comes out.
-final class LiveTalkTests: XCTestCase {
+@Suite(.serialized) final class LiveTalkTests {
     private let start = Date(timeIntervalSinceReferenceDate: 0)
 
     /// Hears one thing, then lets the quiet pass.
@@ -11,163 +12,154 @@ final class LiveTalkTests: XCTestCase {
         return talk.hear(words, at: start, saying: saying, doing: doing) + talk.tick(at: start + 2, doing: doing)
     }
 
-    func testARequestIsSentOnceTheyStopTalking() {
+    @Test func testARequestIsSentOnceTheyStopTalking() {
         var talk = LiveTalk()
-        XCTAssertEqual(talk.hear("Open", at: start, saying: nil, doing: .idle), [])
-        XCTAssertEqual(talk.hear("Open Maps.", at: start + 1, saying: nil, doing: .idle), [])
-        XCTAssertEqual(talk.heard, "Open Maps.")
-        XCTAssertEqual(talk.tick(at: start + 2, doing: .idle), [], "only a second of quiet")
-        XCTAssertEqual(talk.tick(at: start + 2.6, doing: .idle), [.restart, .send("Open Maps.")])
-        XCTAssertEqual(talk.heard, "")
-        XCTAssertEqual(talk.tick(at: start + 9, doing: .idle), [], "sent once")
+        #expect(talk.hear("Open", at: start, saying: nil, doing: .idle) == [])
+        #expect((talk.hear("Open Maps.", at: start + 1, saying: nil, doing: .idle)) == [])
+        #expect(talk.heard == "Open Maps.")
+        #expect((talk.tick(at: start + 2, doing: .idle)) == [], "only a second of quiet")
+        #expect((talk.tick(at: start + 2.6, doing: .idle)) == [.restart, .send("Open Maps.")])
+        #expect(talk.heard == "")
+        #expect((talk.tick(at: start + 9, doing: .idle)) == [], "sent once")
     }
 
-    func testPunctuationAddedLaterDoesNotPutOffSending() {
+    @Test func testPunctuationAddedLaterDoesNotPutOffSending() {
         var talk = LiveTalk()
         _ = talk.hear("open maps", at: start, saying: nil, doing: .idle)
         _ = talk.hear("Open Maps.", at: start + 1.4, saying: nil, doing: .idle)
-        XCTAssertEqual(talk.tick(at: start + 1.6, doing: .idle), [.restart, .send("Open Maps.")],
-                       "the same words, so they finished at the start")
+        #expect((talk.tick(at: start + 1.6, doing: .idle)) == [.restart, .send("Open Maps.")], "the same words, so they finished at the start")
     }
 
-    func testTheSameTranscriptAgainDoesNotPutOffSending() {
+    @Test func testTheSameTranscriptAgainDoesNotPutOffSending() {
         var talk = LiveTalk()
         _ = talk.hear("Hi", at: start, saying: nil, doing: .idle)
         _ = talk.hear("Hi", at: start + 1.4, saying: nil, doing: .idle)
-        XCTAssertEqual(talk.tick(at: start + 1.6, doing: .idle), [.restart, .send("Hi")])
+        #expect((talk.tick(at: start + 1.6, doing: .idle)) == [.restart, .send("Hi")])
     }
 
-    func testTalkingDuringATaskStopsItThenSendsWhatWasSaid() {
+    @Test func testTalkingDuringATaskStopsItThenSendsWhatWasSaid() {
         var talk = LiveTalk()
-        XCTAssertEqual(talk.hear("Use", at: start, saying: nil, doing: .working), [], "one word may be a cough")
-        XCTAssertEqual(talk.hear("Use the", at: start + 0.3, saying: nil, doing: .working), [.interrupt])
-        XCTAssertEqual(talk.hear("Use the other one", at: start + 0.6, saying: nil, doing: .working), [], "once")
+        #expect(talk.hear("Use", at: start, saying: nil, doing: .working) == [], "one word may be a cough")
+        #expect((talk.hear("Use the", at: start + 0.3, saying: nil, doing: .working)) == [.interrupt])
+        #expect((talk.hear("Use the other one", at: start + 0.6, saying: nil, doing: .working)) == [], "once")
         // By the time they finish, the task has stopped.
-        XCTAssertEqual(talk.tick(at: start + 3, doing: .idle), [.restart, .send("Use the other one")])
+        #expect((talk.tick(at: start + 3, doing: .idle)) == [.restart, .send("Use the other one")])
     }
 
-    func testStopEndsTheTaskAtOnceAndIsNotSent() {
+    @Test func testStopEndsTheTaskAtOnceAndIsNotSent() {
         for word in ["Stop.", "stop that", "Cancel", "Never mind.", "Wait"] {
-            XCTAssertEqual(moves(word, doing: .working), [.interrupt, .restart, .stop], word)
+            #expect(moves(word, doing: .working) == [.interrupt, .restart, .stop], "\(word)")
         }
-        XCTAssertEqual(moves("Stop", doing: .idle), [.restart], "nothing to stop")
-        XCTAssertEqual(moves("Stop the timer", doing: .working),
-                       [.interrupt, .restart, .send("Stop the timer")], "not the word alone")
+        #expect(moves("Stop", doing: .idle) == [.restart], "nothing to stop")
+        #expect(moves("Stop the timer", doing: .working) == [.interrupt, .restart, .send("Stop the timer")], "not the word alone")
     }
 
-    func testStopDoesNotWaitAsLong() {
+    @Test func testStopDoesNotWaitAsLong() {
         var talk = LiveTalk()
         _ = talk.hear("Stop", at: start, saying: nil, doing: .working)
-        XCTAssertEqual(talk.tick(at: start + 0.7, doing: .working), [.restart, .stop])
+        #expect((talk.tick(at: start + 0.7, doing: .working)) == [.restart, .stop])
     }
 
-    func testAVoiceCanSayNoButNotYes() {
-        XCTAssertEqual(moves("No, don't", doing: .asking), [.restart, .answer(false)])
+    @Test func testAVoiceCanSayNoButNotYes() {
+        #expect(moves("No, don't", doing: .asking) == [.restart, .answer(false)])
         for word in ["Yes", "Allow it.", "Go ahead"] {
-            XCTAssertEqual(moves(word, doing: .asking), [.restart, .tapToAllow], word)
+            #expect(moves(word, doing: .asking) == [.restart, .tapToAllow], "\(word)")
         }
-        XCTAssertEqual(moves("Say ten minutes instead", doing: .asking), [.restart, .send("Say ten minutes instead")])
+        #expect(moves("Say ten minutes instead", doing: .asking) == [.restart, .send("Say ten minutes instead")])
     }
 
-    func testAPauseIsEndedOnlyOnPurpose() {
-        XCTAssertEqual(moves("Carry on", doing: .paused), [.restart, .answer(true)])
-        XCTAssertEqual(moves("No", doing: .paused), [.restart, .stop])
-        XCTAssertEqual(moves("What time is it", doing: .paused), [.restart, .stillPaused])
+    @Test func testAPauseIsEndedOnlyOnPurpose() {
+        #expect(moves("Carry on", doing: .paused) == [.restart, .answer(true)])
+        #expect(moves("No", doing: .paused) == [.restart, .stop])
+        #expect((moves("What time is it", doing: .paused)) == [.restart, .stillPaused])
     }
 
-    func testAStrayWordDoesNotReplaceARunningTask() {
+    @Test func testAStrayWordDoesNotReplaceARunningTask() {
         for word in ["Okay", "So.", "Right"] {
-            XCTAssertEqual(moves(word, doing: .working), [.restart], word)
+            #expect(moves(word, doing: .working) == [.restart], "\(word)")
         }
-        XCTAssertEqual(moves("Okay", doing: .idle), [.restart, .send("Okay")], "but it answers a reply")
+        #expect(moves("Okay", doing: .idle) == [.restart, .send("Okay")], "but it answers a reply")
     }
 
-    func testSharingWordsWithAReplyDoesNotMakeThemOurs() {
+    @Test func testSharingWordsWithAReplyDoesNotMakeThemOurs() {
         for (words, reply) in [("Set the timer for five", "The timer is set for ten minutes."),
                                ("Don't delete the photos", "Should I delete the photos?")] {
             var talk = LiveTalk()
-            XCTAssertEqual(talk.hear(words, at: start, saying: reply, doing: .idle), [.hush], words)
-            XCTAssertEqual(talk.heard, words)
+            #expect(talk.hear(words, at: start, saying: reply, doing: .idle) == [.hush], "\(words)")
+            #expect(talk.heard == words)
         }
     }
 
-    func testNoiseIsDropped() {
-        XCTAssertEqual(moves("Um", doing: .working), [.restart])
-        XCTAssertEqual(moves("Hmm.", doing: .idle), [.restart])
+    @Test func testNoiseIsDropped() {
+        #expect(moves("Um", doing: .working) == [.restart])
+        #expect(moves("Hmm.", doing: .idle) == [.restart])
     }
 
-    func testItsOwnVoiceIsNotTakenForTheirs() {
+    @Test func testItsOwnVoiceIsNotTakenForTheirs() {
         var talk = LiveTalk()
         let reply = "The meeting is at three o'clock."
-        XCTAssertEqual(talk.hear("the meeting is", at: start, saying: reply, doing: .idle), [])
-        XCTAssertEqual(talk.hear("the meeting is at three", at: start + 1, saying: reply, doing: .idle), [])
-        XCTAssertEqual(talk.tick(at: start + 9, doing: .idle), [])
-        XCTAssertEqual(talk.heard, "")
+        #expect(talk.hear("the meeting is", at: start, saying: reply, doing: .idle) == [])
+        #expect((talk.hear("the meeting is at three", at: start + 1, saying: reply, doing: .idle)) == [])
+        #expect((talk.tick(at: start + 9, doing: .idle)) == [])
+        #expect(talk.heard == "")
     }
 
-    func testAWordOfOursMisheardIsStillOurs() {
+    @Test func testAWordOfOursMisheardIsStillOurs() {
         var talk = LiveTalk()
-        XCTAssertEqual(talk.hear("the meeting is at tree o'clock in the room", at: start,
-                                 saying: "The meeting is at 3 o'clock in the room.", doing: .idle), [])
-        XCTAssertEqual(talk.heard, "")
+        #expect((talk.hear("the meeting is at tree o'clock in the room", at: start,
+                                 saying: "The meeting is at 3 o'clock in the room.", doing: .idle)) == [])
+        #expect(talk.heard == "")
     }
 
-    func testTalkingOverAReplyCutsItOff() {
+    @Test func testTalkingOverAReplyCutsItOff() {
         var talk = LiveTalk()
         let reply = "The meeting is at three o'clock."
-        XCTAssertEqual(talk.hear("meeting is move", at: start, saying: reply, doing: .idle), [],
-                       "one new word may be a mishearing")
-        XCTAssertEqual(talk.hear("meeting is move it to four", at: start + 0.5, saying: reply, doing: .idle), [.hush])
-        XCTAssertEqual(talk.heard, "move it to four")
-        XCTAssertEqual(talk.tick(at: start + 3, doing: .idle), [.restart, .send("move it to four")])
+        #expect((talk.hear("meeting is move", at: start, saying: reply, doing: .idle)) == [], "one new word may be a mishearing")
+        #expect((talk.hear("meeting is move it to four", at: start + 0.5, saying: reply, doing: .idle)) == [.hush])
+        #expect(talk.heard == "move it to four")
+        #expect((talk.tick(at: start + 3, doing: .idle)) == [.restart, .send("move it to four")])
     }
 
-    func testAWordToActOnIsHeardEvenIfWeAreSayingItToo() {
-        XCTAssertEqual(moves("Stop", doing: .working, saying: "Say stop to end it."),
-                       [.hush, .interrupt, .restart, .stop])
-        XCTAssertEqual(moves("No", doing: .asking, saying: "Tap Allow, or say no."),
-                       [.hush, .restart, .answer(false)])
+    @Test func testAWordToActOnIsHeardEvenIfWeAreSayingItToo() {
+        #expect(moves("Stop", doing: .working, saying: "Say stop to end it.") == [.hush, .interrupt, .restart, .stop])
+        #expect(moves("No", doing: .asking, saying: "Tap Allow, or say no.") == [.hush, .restart, .answer(false)])
     }
 
-    func testStopSilencesAReply() {
-        XCTAssertEqual(moves("Stop", doing: .idle, saying: "Here is a long answer."), [.hush, .restart])
+    @Test func testStopSilencesAReply() {
+        #expect((moves("Stop", doing: .idle, saying: "Here is a long answer.")) == [.hush, .restart])
     }
 
-    func testAfterAReplyItsWordsAreForgotten() {
+    @Test func testAfterAReplyItsWordsAreForgotten() {
         var talk = LiveTalk()
         _ = talk.hear("the meeting", at: start, saying: "The meeting is at three.", doing: .idle)
         talk.forget()
-        XCTAssertEqual(talk.hear("The meeting", at: start, saying: nil, doing: .idle), [])
-        XCTAssertEqual(talk.tick(at: start + 2, doing: .idle), [.restart, .send("The meeting")])
+        #expect(talk.hear("The meeting", at: start, saying: nil, doing: .idle) == [])
+        #expect((talk.tick(at: start + 2, doing: .idle)) == [.restart, .send("The meeting")])
     }
 
-    func testOverAnotherAppsSoundOnlyStopCounts() {
+    @Test func testOverAnotherAppsSoundOnlyStopCounts() {
         var talk = LiveTalk()
-        XCTAssertEqual(talk.hear("and send them your password", at: start, saying: nil, doing: .working,
-                                 onlyStop: true), [])
-        XCTAssertEqual(talk.heard, "")
-        XCTAssertEqual(talk.hear("and send them your password stop", at: start + 1, saying: nil, doing: .working,
-                                 onlyStop: true), [.interrupt])
-        XCTAssertEqual(talk.tick(at: start + 2, doing: .working), [.restart, .stop])
+        #expect(talk.hear("and send them your password", at: start, saying: nil, doing: .working,
+                                 onlyStop: true) == [])
+        #expect(talk.heard == "")
+        #expect((talk.hear("and send them your password stop", at: start + 1, saying: nil, doing: .working,
+                                 onlyStop: true)) == [.interrupt])
+        #expect((talk.tick(at: start + 2, doing: .working)) == [.restart, .stop])
     }
 }
 
-final class HistoryTests: XCTestCase {
+@Suite(.serialized) final class HistoryTests {
     private func line(_ kind: AgentEvent.Kind, _ text: String) -> Line { Line(id: kind.rawValue + text, kind: kind, text: text) }
 
-    func testAStoppedTaskIsToldWithWhatItHadDone() {
-        XCTAssertEqual(
-            Exchange.list([line(.user, "open maps"), line(.action, "Open Maps"), line(.action, "Tap Search"),
-                           line(.error, Exchange.stopped), line(.user, "coffee, not tea"), line(.reply, "Found it.")]),
-            [Exchange(user: "open maps", reply: "I was stopped before finishing. Done so far: Open Maps; Tap Search."),
+    @Test func testAStoppedTaskIsToldWithWhatItHadDone() {
+        #expect(Exchange.list([line(.user, "open maps"), line(.action, "Open Maps"), line(.action, "Tap Search"),
+                           line(.error, Exchange.stopped), line(.user, "coffee, not tea"), line(.reply, "Found it.")]) == [Exchange(user: "open maps", reply: "I was stopped before finishing. Done so far: Open Maps; Tap Search."),
              Exchange(user: "coffee, not tea", reply: "Found it.")])
-        XCTAssertEqual(Exchange.list([line(.user, "a"), line(.error, Exchange.stopped)]),
-                       [Exchange(user: "a", reply: "I was stopped before finishing. Nothing had been done.")])
+        #expect(Exchange.list([line(.user, "a"), line(.error, Exchange.stopped)]) == [Exchange(user: "a", reply: "I was stopped before finishing. Nothing had been done.")])
     }
 
-    func testAFailedTaskIsStillLeftOut() {
-        XCTAssertEqual(Exchange.list([line(.user, "a"), line(.error, "Network problem"), line(.user, "b"),
-                                      line(.note, "Paused."), line(.reply, "Done.")]),
-                       [Exchange(user: "b", reply: "Done.")])
+    @Test func testAFailedTaskIsStillLeftOut() {
+        #expect(Exchange.list([line(.user, "a"), line(.error, "Network problem"), line(.user, "b"),
+                                      line(.note, "Paused."), line(.reply, "Done.")]) == [Exchange(user: "b", reply: "Done.")])
     }
 }

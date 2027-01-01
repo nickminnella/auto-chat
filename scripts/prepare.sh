@@ -3,7 +3,6 @@
 #   Shared/Secret.swift     a secret of your own
 #   Local/Sources/          where sign-in is checked, empty until set up
 #   Config/Local.xcconfig   your Apple team and bundle id prefix
-#   Bridge/lib/             the Rust bridge
 # TEAM and BUNDLE_PREFIX override what goes into Local.xcconfig.
 set -eu
 cd "$(dirname "$0")/.."
@@ -46,5 +45,3 @@ if [ ! -f Config/Local.xcconfig ]; then
     printf 'DEVELOPMENT_TEAM = %s\nBUNDLE_PREFIX = %s\n' "$team" "$prefix" > Config/Local.xcconfig
     echo "made Config/Local.xcconfig (team $team, prefix $prefix)"
 fi
-
-[ -f Bridge/lib/iphoneos/libbridge.a ] || sh scripts/build-bridge.sh

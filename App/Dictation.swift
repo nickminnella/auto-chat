@@ -9,7 +9,9 @@ final class Dictation {
     private(set) var text = ""
     var problem: String?
 
-    private let recognizer = SFSpeechRecognizer()
+    /// Not made until talked to. The chat screen makes one of these on every redraw and
+    /// throws it away, and letting a recognizer go waits on the speech service.
+    @ObservationIgnored private lazy var recognizer = SFSpeechRecognizer()
     private let audio = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?

@@ -2,8 +2,11 @@ import Foundation
 
 public enum ScrollDirection: String { case up, down, left, right }
 
-/// The hands and eyes. The engine implements this with XCUITest.
+/// The hands and eyes. The engine implements this with remote touch, from a Mac.
 public protocol PhoneDriver {
+    /// False when the screen is read from its picture alone, so a button with
+    /// no words on it (a send arrow, say) is not known to be there.
+    var readsEverything: Bool { get }
     /// The chat app's bundle id. The model may look at it, never operate it.
     var ownApp: String { get }
     /// Bundle id of the app in front right now, which need not be the one last
@@ -32,6 +35,21 @@ public protocol PhoneDriver {
     func pressHome()
     func returnToChat()
     func wait(seconds: Double)
+    /// Returns once what was last done has stopped moving. A screen that is still
+    /// sliding in reads as two screens at once.
+    func steady()
+    /// A pop-up of iOS's own is up, such as a permission request. It calls itself
+    /// the app in front, over whichever app is in use.
+    var popUp: Bool { get }
+}
+
+public extension PhoneDriver {
+    func steady() {}
+    var popUp: Bool { false }
+}
+
+public extension PhoneDriver {
+    var readsEverything: Bool { true }
 }
 
 /// Where progress goes, and where permission comes from.
@@ -61,6 +79,10 @@ public final class Agent {
     private var startedIn: String?
     /// The phone has been given back to them; nothing more is done on it.
     private var handedBack = false
+    /// The app a pop-up came up over, until the screen is read without one.
+    private var underPopUp: String?
+    /// Why stepAside last stopped what was about to happen.
+    private var interruption = ""
     /// What the person asked for, in their own words.
     private var task = ""
 
@@ -75,6 +97,7 @@ public final class Agent {
         lookedAt = driver.frontApp
         startedIn = lookedAt
         handedBack = false
+        underPopUp = nil
         var messages: [[String: Any]] = [["role": "user", "content": Self.opening(request)]]
         var reply = ""
         for _ in 0..<Self.maxSteps {
@@ -126,7 +149,7 @@ public final class Agent {
         let name = call["name"] as? String ?? ""
         let input = call["input"] as? [String: Any] ?? [:]
         do {
-            var summary = "Paused while the person used the phone, so nothing was done. The screen now:"
+            var summary = ""
             var wantImage = false
             var content: [[String: Any]] = []
             // Only these can put another app in front; a change after anything else is the person's doing.
@@ -140,6 +163,7 @@ public final class Agent {
                 summary = "The chat was left where it is. Give your reply now."
             } else if try stepAside() {
                 mayLeave = false
+                summary = "\(interruption), so nothing was done. The screen now:"
             } else {
                 // Nothing is touched or read under the person's hands.
                 (summary, wantImage) = try act(name, input, askBeforeSending: askBeforeSending)
@@ -186,11 +210,17 @@ public final class Agent {
                 throw ToolError(message: "The user asked from elsewhere; do not bring auto-chat forward. Just reply.")
             }
             sink.emit(.action, "Open \(app)")
-            return (try driver.openApp(app), false)
+            let opened = try driver.openApp(app)
+            guard let names = input["then"] as? [String], !names.isEmpty else { return (opened, false) }
+            lookedAt = driver.frontApp
+            return (opened + " " + (try follow(names, askBeforeSending: askBeforeSending)), false)
         case "look":
             sink.emit(.action, "Look at the screen")
             return ("Current screen:", input["screenshot"] as? Bool ?? false)
         case "tap":
+            if let names = input["labels"] as? [String], !names.isEmpty {
+                return (try follow(names, askBeforeSending: askBeforeSending), false)
+            }
             if let list = input["elements"] as? [Int], !list.isEmpty {
                 return try tapInTurn(list, askBeforeSending: askBeforeSending)
             }
@@ -313,7 +343,24 @@ public final class Agent {
     @discardableResult
     private func stepAside() throws -> Bool {
         var paused = false
+        // A reading can be wrong for a moment, as while a pop-up is on its way, and a pause needs the person.
+        if driver.frontApp != lookedAt, !driver.popUp { driver.wait(seconds: 0.8) }
         while driver.frontApp != lookedAt {
+            // A pop-up of iOS's own is nobody using the phone, and bringing the app forward
+            // does not close it. The model is shown it, and what it had aimed at is left alone.
+            if driver.popUp {
+                underPopUp = underPopUp ?? lookedAt
+                lookedAt = driver.frontApp
+                interruption = "An iOS pop-up came up"
+                return true
+            }
+            if let under = underPopUp, driver.frontApp == under {
+                lookedAt = under
+                underPopUp = nil
+                interruption = "The pop-up closed"
+                return true
+            }
+            interruption = "Paused while the person used the phone"
             if !sink.pause("Another app came to the front. Resume to carry on.") { throw CancellationError() }
             paused = true
             driver.resume(lookedAt)
@@ -330,7 +377,10 @@ public final class Agent {
         while true {
             if goes > 0 { lookedAt = driver.frontApp; goes -= 1 } else { try stepAside() }
             let state = driver.screen(withImage: withImage)
-            if driver.frontApp == lookedAt { return state }
+            if driver.frontApp == lookedAt {
+                if !driver.popUp { underPopUp = nil }
+                return state
+            }
         }
     }
 
@@ -376,8 +426,13 @@ public final class Agent {
         if let top = last?.keyboardTop, target.y >= top {
             throw ToolError(message: "That is on the keyboard. Use type_text; set submit to press Return.")
         }
-        if Safety.tapNeedsYes(label: label, screen: last, app: driver.frontApp, askBeforeSending: askBeforeSending) {
-            try permit("Tap \(what) in \(appName)?")
+        let unread = target.element == nil && !driver.readsEverything
+        if Safety.tapNeedsYes(label: label, screen: last, app: driver.frontApp, askBeforeSending: askBeforeSending)
+            || unread && Safety.unreadTapNeedsYes(screen: last, app: driver.frontApp, askBeforeSending: askBeforeSending) {
+            // A pop-up is asked about by what it says: "Allow" alone could be anything.
+            let title = driver.popUp
+                ? last?.elements.first { $0.type != "Button" && !$0.label.trimmingCharacters(in: .whitespaces).isEmpty }?.label : nil
+            try permit("Tap \(what) \(title.map { "on the pop-up “\(ScreenState.clip($0))”" } ?? "in \(appName)")?")
         }
         sink.emit(.action, "\(long ? "Hold" : "Tap") \(what)")
         driver.tap(x: target.x, y: target.y, long: long)
@@ -402,7 +457,7 @@ public final class Agent {
             if done > 0 || run.count > 1 {
                 if sink.isCancelled { throw CancellationError() }
                 let stopped = "Tapped \(done) of \(wanted.count), then stopped because "
-                if try stepAside() { return (stopped + "the person used the phone.", false) }
+                if try stepAside() { return (stopped + "\(interruption.lowercased()).", false) }
                 let now = try read(withImage: false, arriving: false)
                 last = now
                 // Without a name there is no telling that it is still the same thing.
@@ -433,6 +488,58 @@ public final class Agent {
             done += 1
         }
         return ("Tapped all \(wanted.count). Check that each one took.", false)
+    }
+
+    /// Taps things by name, one screen after another, so a way the model already
+    /// knows costs one turn and not one for every screen. Each tap is checked like any other.
+    private func follow(_ names: [String], askBeforeSending: Bool) throws -> String {
+        guard names.count <= 8 else { throw ToolError(message: "Give at most 8 names.") }
+        var done = 0
+        func stopped(_ why: String) -> String { "Tapped \(done) of \(names.count), then stopped\(why)" }
+        for name in names {
+            var found: [ScreenElement] = []
+            driver.steady()
+            // A screen that loads its rows late gets two more looks.
+            for look in 0..<3 where found.isEmpty {
+                if sink.isCancelled { throw CancellationError() }
+                if look > 0 { driver.wait(seconds: 0.4) }
+                if try stepAside() { return stopped(" because \(interruption.lowercased()).") }
+                last = try read(withImage: false, arriving: false)
+                found = last.map { Self.named(name, on: $0) } ?? []
+            }
+            guard let screen = last, let element = found.first else {
+                return stopped(" because “\(name)” is not on this screen.")
+            }
+            if found.count > 1 { return stopped(" because more than one thing here is called “\(name)”.") }
+            do {
+                try tap((element.centerX, element.centerY, Self.riskiest(element, in: screen)),
+                        long: false, askBeforeSending: askBeforeSending)
+            } catch let error as ToolError {
+                // Told with the new screen, not as a bare error: the model has not seen where it got to.
+                sink.emit(.action, "Couldn't: \(error.message)")
+                return stopped(". \(error.message)")
+            }
+            done += 1
+            if driver.frontApp != lookedAt, done < names.count { return stopped(" because another app came up.") }
+        }
+        driver.steady()
+        return "Tapped \(names.joined(separator: ", then "))."
+    }
+
+    /// What on the screen goes by this name: buttons and rows before plain text, never a title.
+    static func named(_ name: String, on screen: ScreenState) -> [ScreenElement] {
+        let same = screen.elements.prefix(ScreenState.maxElements).filter {
+            $0.enabled && $0.label.caseInsensitiveCompare(name) == .orderedSame
+                && $0.type != "Heading" && $0.type != "NavigationBar"
+        }
+        let buttons = same.filter { !["Text", "StaticText", "Image", "Element"].contains($0.type) }
+        var places: [ScreenElement] = []
+        for element in buttons.isEmpty ? same : buttons
+        where !places.contains(where: { abs($0.centerX - element.centerX) < $0.width / 2
+                                        && abs($0.centerY - element.centerY) < $0.height / 2 }) {
+            places.append(element)
+        }
+        return places
     }
 
     /// The next taps that can go as one: keys of a number pad, where a press is
@@ -479,7 +586,8 @@ public final class Agent {
             throw ToolError(message: "The user said no. Do not try this again or work around it; say what you did not do.")
         }
         if touching { try keepOffOwnApp() }
-        try stepAside()
+        // The yes was for what was there before the pop-up.
+        if try stepAside(), driver.popUp { throw ToolError(message: "\(interruption), so nothing was done.") }
     }
 
     private func target(_ input: [String: Any]) throws -> (x: Int, y: Int, element: ScreenElement?) {
@@ -554,7 +662,10 @@ public final class Agent {
     Use drag for sliders, reordering, swiping a row and drawing. To replace what a field holds, use \
     clear_text and then type_text. Use paste for what is on the clipboard. \
     When you already know several taps on one screen (a keypad, a calculator, switches, one button several \
-    times), send them together as tap's elements, repeating a number to press it again.
+    times), send them together as tap's elements, repeating a number to press it again. \
+    When you know the way through an app by the names on its rows and buttons (Settings, then General, then \
+    About), give them all at once: open_app's then, or tap's labels. It stops at the first name that is not \
+    there and shows you where it got to.
 
     Work directly: open the app you need with open_app (no need to go to the Home Screen first) and take \
     the fewest steps that finish the job. If something is off screen, scroll. If a screen is still loading, wait.
@@ -580,14 +691,16 @@ public final class Agent {
         let integer: [String: Any] = ["type": "integer"]
         let bool: [String: Any] = ["type": "boolean"]
         return [
-            tool("open_app", "Open an installed app by its name (or bundle id) and see its screen.",
-                 ["name": string], required: ["name"]),
+            tool("open_app", "Open an installed app by its name (or bundle id) and see its screen. If you know the way "
+                 + "from there, give then: the names of the rows or buttons to tap, in order.",
+                 ["name": string, "then": ["type": "array", "items": string]], required: ["name"]),
             tool("look", "Read the current screen again. Set screenshot to true to also get a picture.",
                  ["screenshot": bool]),
             tool("tap", "Tap an element by number, or a point by x and y. long_press holds instead. To press several "
-                 + "buttons that stay where they are, give elements: numbers from this screen, tapped in turn.",
+                 + "buttons that stay where they are, give elements: numbers from this screen, tapped in turn. To go "
+                 + "through several screens whose rows or buttons you can name, give labels: tapped one screen after another.",
                  ["element": integer, "x": integer, "y": integer, "long_press": bool,
-                  "elements": ["type": "array", "items": integer]]),
+                  "elements": ["type": "array", "items": integer], "labels": ["type": "array", "items": string]]),
             tool("type_text", "Type into the focused field (tap the field first). submit presses Return afterwards.",
                  ["text": string, "submit": bool], required: ["text"]),
             tool("scroll", "Scroll to see more in that direction.",

@@ -20,7 +20,16 @@ final class AppModel {
     static let shared = AppModel()
 
     struct Asked: Equatable { var id: Int; var text: String; var paused: Bool }
-    enum Engine: Equatable { case offline, starting, ready, busy, asking }
+    enum Engine: Equatable { case offline, ready, busy, asking }
+
+    /// A simulator is on the Mac itself, so its engine needs no address or code.
+    static let simulated: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }()
 
     /// Who is signed in; empty when nobody is.
     private(set) var user = Keychain.read(account: Keychain.user)
@@ -31,7 +40,8 @@ final class AppModel {
     private(set) var question: Asked?
     /// Something the person needs to do, shown above the input bar.
     var notice: String?
-    private(set) var rearming = false
+    /// Nil until the Mac has said whether it has a real iPhone to operate.
+    private(set) var macHasIPhone: Bool?
 
     var provider: Provider { didSet { defaults.set(provider.rawValue, forKey: "provider") } }
     private var keys = Dictionary(uniqueKeysWithValues: Provider.allCases.map { ($0, Keychain.read($0)) })
@@ -79,14 +89,10 @@ final class AppModel {
     /// Saved under the name of the switch it replaced, so that choice carries over.
     var askBeforeSending: Bool { didSet { defaults.set(askBeforeSending, forKey: "confirmRisky") } }
 
-    /// Tasks run on a simulated iPhone on a Mac, so this screen is left alone.
-    var onMac: Bool {
-        didSet {
-            defaults.set(onMac, forKey: "onMac")
-            connect()
-            if onMac { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
-        }
-    }
+    /// Tasks run on a simulated iPhone on the Mac, so this screen is left alone.
+    var onMac: Bool { didSet { defaults.set(onMac, forKey: "onMac") } }
+    /// Tasks are carried out on the screen this app is on.
+    var operatesThisScreen: Bool { Self.simulated || !onMac }
     var macAddress: String { didSet { defaults.set(macAddress, forKey: "macAddress"); connect() } }
     var macCode: String {
         didSet {
@@ -117,8 +123,10 @@ final class AppModel {
     /// They paused listening, and only they start it again.
     private var listeningPaused = false
     /// Each engine's place in its events is kept apart, so switching repeats nothing.
-    private var suffix: String { onMac ? ".mac" : "" }
-    private var transcript: URL { Rearm.documents.appendingPathComponent("chats.json") }
+    private var suffix: String { Self.simulated ? "" : ".mac" }
+    private var transcript: URL { URL.documentsDirectory.appendingPathComponent("chats.json") }
+    private let speaker = AVSpeechSynthesizer()
+    private let standby = Standby()
 
     init() {
         provider = defaults.string(forKey: "provider").flatMap(Provider.init) ?? .anthropic
@@ -146,7 +154,12 @@ final class AppModel {
 
     /// Points at the engine the settings ask for, forgetting what the last one was doing.
     private func connect() {
-        client = onMac ? EngineClient.mac(address: macAddress, code: macCode) : .phone
+        client = Self.simulated ? .local : EngineClient.mac(address: macAddress, code: macCode)
+        // Its banners come from here: a Mac cannot put one on this screen.
+        if client != nil, !Self.simulated {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        macHasIPhone = nil
         fresh = true
         forgetHeard()
         missed = 0
@@ -164,14 +177,14 @@ final class AppModel {
                 chats = saved
             } else {
                 // Set aside rather than written over by the next save.
-                let aside = Rearm.documents.appendingPathComponent("chats.damaged.json")
+                let aside = URL.documentsDirectory.appendingPathComponent("chats.damaged.json")
                 try? FileManager.default.removeItem(at: aside)
                 try? FileManager.default.moveItem(at: transcript, to: aside)
             }
             return
         }
         // The single chat of earlier versions becomes the first one.
-        let old = Rearm.documents.appendingPathComponent("chat.json")
+        let old = URL.documentsDirectory.appendingPathComponent("chat.json")
         guard let lines = try? JSONDecoder().decode([Line].self, from: Data(contentsOf: old)) else { return }
         chats = Chats(lines: lines)
         // Kept until the new file is written, then removed so that deleting a chat really does.
@@ -184,13 +197,15 @@ final class AppModel {
 
     func startPolling() {
         endBackground()
+        standby.stop(after: speaker)
         Task { await startLive() }
-        Rearm.securePairing()
         poller?.cancel()
         poller = Task {
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .milliseconds(isWorking ? 250 : 800))
+                // Left behind with a task: over once that has ended and the answer has been read.
+                if standby.running, standby.expired || engine == .ready && !sending && !speaker.isSpeaking { stopPolling() }
             }
         }
     }
@@ -198,10 +213,11 @@ final class AppModel {
     func stopPolling() {
         poller?.cancel()
         endBackground()
+        standby.stop(after: speaker)
     }
 
-    /// A task on the Mac carries on by itself, and nothing there can put a banner on this
-    /// phone. iOS allows about half a minute more to watch for one after the app is left.
+    /// A task on the Mac carries on by itself, and nothing there can speak or put a banner on
+    /// this phone, so the app keeps watching until it ends.
     func enterBackground() {
         // A task that takes another app to the front is still talked to there.
         // Leaving with nothing going on closes the microphone.
@@ -209,7 +225,8 @@ final class AppModel {
             if isWorking || sending { return }
             stopLive()
         }
-        guard onMac, isWorking || sending else { return stopPolling() }
+        guard !Self.simulated, isWorking || sending else { return stopPolling() }
+        if standby.start() { return }
         background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.stopPolling() }
     }
 
@@ -229,10 +246,11 @@ final class AppModel {
         guard let status else {
             missed += 1
             // Over a network one lost answer means little, and showing it would flicker the screen.
-            if engine != .starting, !onMac || missed >= 3 { engine = .offline; partial = ""; question = nil }
+            if Self.simulated || missed >= 3 { engine = .offline; partial = ""; question = nil }
             return false
         }
         missed = 0
+        macHasIPhone = status.iphone
         if status.boot != boot { boot = status.boot; lastEvent = 0; defaults.set(boot, forKey: "boot" + suffix) }
         let new = status.events.filter { $0.id > lastEvent }
         if let last = new.last {
@@ -253,10 +271,16 @@ final class AppModel {
                 voiced = "\(boot)-\(status.questionID)"
                 voice.say(status.paused ? "Paused. \(asked) You can also just tell me to." : "I need your OK. \(asked) Tap Allow, or tell me not to.")
             }
+        } else if speak, !fresh, !quietly, !muted {
+            // One voice at a time: the newest answer is the one worth hearing.
+            if let said = new.last(where: { $0.kind == .reply }) {
+                speaker.stopSpeaking(at: .immediate)
+                if standby.running { standby.turnOthersDown() }
+                speaker.speak(Speaking.utterance(said.text))
+            }
         }
         fresh = false
-        // The engine on this phone puts up its own banners.
-        let away = onMac && !quietly && UIApplication.shared.applicationState != .active
+        let away = !Self.simulated && !quietly && UIApplication.shared.applicationState != .active
         if away {
             if let asked = status.question, question?.id != status.questionID { banner("Open auto-chat to answer", asked) }
             if let said = new.last(where: { $0.kind == .reply || $0.kind == .error }) { banner("auto-chat", said.text) }
@@ -294,47 +318,17 @@ final class AppModel {
         return "Still working on it. Open auto-chat to see how it goes."
     }
 
-    /// Re-arms if needed, starts the engine and waits for it to answer.
-    /// A Mac's engine is started on the Mac, so there it only looks.
+    /// The engine is started on the Mac, so from here it can only be looked for.
     @discardableResult
-    func startEngine() async -> Bool {
+    func findEngine() async -> Bool {
         if await refresh() { return true }
-        if onMac {
-            guard let client else { notice = "Add your Mac's Tailscale address in Settings."; return false }
-            notice = await client.macProblem()
-            return await refresh()
-        }
-        engine = .starting
-        notice = nil
-        var armError: String?
-        if Rearm.isSetUp, await Rearm.tunnelIsUp() { armError = await rearm() }
-        if let problem = EngineLoader.start() {
-            engine = .offline
-            notice = armError ?? problem
+        guard !Self.simulated else {
+            notice = "Start the engine on your Mac: sh scripts/simulator.sh"
             return false
         }
-        for _ in 0..<40 {
-            try? await Task.sleep(for: .milliseconds(500))
-            if await refresh() { return true }
-        }
-        engine = .offline
-        notice = armError ?? "The engine didn't start. After a restart, connect LocalDevVPN and tap Start again."
-        return false
-    }
-
-    /// Nil when the developer image is mounted.
-    @discardableResult
-    func rearm() async -> String? {
-        guard Rearm.isSetUp else { return "Phone setup is missing. Run scripts/setup-phone.sh once." }
-        rearming = true
-        defer { rearming = false }
-        let result = await Rearm.arm()
-        return result.hasPrefix("error: ") ? "Couldn't re-arm: " + result.dropFirst(7) : nil
-    }
-
-    func quitEngine() async {
-        await client?.quit()
-        engine = .offline
+        guard let client else { notice = "Add your Mac's Tailscale address in Settings."; return false }
+        notice = await client.macProblem()
+        return await refresh()
     }
 
     // MARK: - Signing in
@@ -368,10 +362,12 @@ final class AppModel {
         let chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
         return RunRequest(task: task, provider: provider, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
                           model: chosen.isEmpty ? provider.defaultModel : chosen,
-                          // A Mac would say it out loud over there, to nobody. In live mode
-                          // it is read out here, where the microphone knows about it.
-                          effort: thinkHarder ? "medium" : "low", speak: speak && !onMac && !voice.running,
-                          askBeforeSending: askBeforeSending, history: Array(Exchange.list(lines).suffix(4)))
+                          // A Mac would say it out loud over there, to nobody, so replies are
+                          // read out here instead.
+                          effort: thinkHarder ? "medium" : "low", speak: false,
+                          askBeforeSending: askBeforeSending, history: Array(Exchange.list(lines).suffix(4)),
+                          // The app in a simulator can only mean the simulator.
+                          background: Self.simulated || onMac)
     }
 
     func send(_ text: String) async {
@@ -385,7 +381,7 @@ final class AppModel {
         defer { sending = false }
         // Settings can point elsewhere while this waits, and a task meant for one engine must not reach another.
         let target = client?.link
-        guard await startEngine(), client?.link === target, stops == since else { return }
+        guard await findEngine(), client?.link === target, stops == since else { return }
         if await run(task) {
             engine = .busy
             // Said while it was on its way, when there was nothing there to stop.

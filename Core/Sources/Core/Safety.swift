@@ -45,6 +45,12 @@ public enum Safety {
             || has(label, sendingWords) && (askBeforeSending || involvesMoney(screen, app: app))
     }
 
+    /// A tap on something that could not be read. Where money is, it may pay;
+    /// in a chat or mail app it may send.
+    public static func unreadTapNeedsYes(screen: ScreenState?, app: String?, askBeforeSending: Bool) -> Bool {
+        involvesMoney(screen, app: app) || askBeforeSending && submitSends(app: app)
+    }
+
     /// What a drag would touch that needs a yes, or nil. Besides dragging onto
     /// or from a button that pays or deletes, a quick sideways swipe on a list
     /// row can delete it, and one where money is can pay ("slide to send").

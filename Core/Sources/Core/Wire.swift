@@ -34,11 +34,15 @@ public struct RunRequest: Codable, Equatable {
     public var history: [Exchange]
     /// Test override. The engine honours it only when it points at this phone.
     public var baseURL: String?
+    /// True for the Mac's simulated iPhone, false for the real one. Nil lets the engine choose,
+    /// and it takes over a real screen only when it has no other.
+    public var background: Bool?
 
     public init(task: String, provider: Provider = .anthropic, apiKey: String, model: String, effort: String = "low",
-                speak: Bool = true, askBeforeSending: Bool = true, history: [Exchange] = [], baseURL: String? = nil) {
+                speak: Bool = true, askBeforeSending: Bool = true, history: [Exchange] = [], baseURL: String? = nil, background: Bool? = nil) {
         self.task = task; self.provider = provider; self.apiKey = apiKey; self.model = model; self.effort = effort
         self.speak = speak; self.askBeforeSending = askBeforeSending; self.history = history; self.baseURL = baseURL
+        self.background = background
     }
 }
 
@@ -72,10 +76,13 @@ public struct EngineStatus: Codable, Equatable {
     public var questionID: Int
     /// The question is Resume or Stop, not Allow or Don't.
     public var paused: Bool
+    /// True when the engine has a real iPhone it can operate.
+    public var iphone: Bool?
     public init(boot: String, state: State, events: [AgentEvent], partial: String, question: String?, questionID: Int,
-                paused: Bool = false) {
+                paused: Bool = false, iphone: Bool? = nil) {
         self.boot = boot; self.state = state; self.events = events; self.partial = partial
         self.question = question; self.questionID = questionID; self.paused = paused
+        self.iphone = iphone
     }
 }
 

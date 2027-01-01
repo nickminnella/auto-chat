@@ -1,0 +1,11 @@
+# A stand-in for the crates.io crate of the same name, which was not in the local
+# registry when this was written. It has only what idevice calls. To use the real
+# one, delete this folder and the [patch] section in ../../Cargo.toml.
+[package]
+name = "ns-keyed-archive"
+version = "0.1.5"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+plist = "1"

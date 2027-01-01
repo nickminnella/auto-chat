@@ -1,7 +1,8 @@
-import XCTest
+import Foundation
+import Testing
 @testable import Core
 
-final class LinkTests: XCTestCase {
+@Suite(.serialized) final class LinkTests {
     private let secret = "0123456789abcdef-shared-secret"
 
     /// An engine reached without a network, on a clock `skew` seconds from ours, as another machine's is.
@@ -37,55 +38,55 @@ final class LinkTests: XCTestCase {
         }
     }
 
-    func testAnotherMachinesClockIsAskedForFirst() async {
+    @Test func testAnotherMachinesClockIsAskedForFirst() async {
         for skew in [-90_000.0, 90_000] {
             let engine = Engine(secret: secret, skew: skew)
             let link = engine.link(secret: secret)
             let status = await link.call("/status", Data("a".utf8))
-            XCTAssertEqual(status, .answered(status: 200, body: Data("a".utf8)))
+            #expect(status == .answered(status: 200, body: Data("a".utf8)))
             let run = await link.call("/run", Data("b".utf8))
-            XCTAssertEqual(run, .answered(status: 409, body: Data("b".utf8)), "the engine's own status comes through")
-            XCTAssertEqual(engine.asked, ["/status", "/run"], "the time is not handed to the router")
+            #expect(run == .answered(status: 409, body: Data("b".utf8)), "the engine's own status comes through")
+            #expect(engine.asked == ["/status", "/run"], "the time is not handed to the router")
         }
     }
 
-    func testWithoutAskingAnotherMachineRefuses() async {
+    @Test func testWithoutAskingAnotherMachineRefuses() async {
         let engine = Engine(secret: secret, skew: 90_000)
         let reply = await engine.link(secret: secret, remote: false).call("/status")
-        XCTAssertEqual(reply, .refused)
-        XCTAssertEqual(engine.asked, [])
+        #expect(reply == .refused)
+        #expect(engine.asked == [])
     }
 
-    func testARestartedMacIsFoundAgain() async {
+    @Test func testARestartedMacIsFoundAgain() async {
         let engine = Engine(secret: secret, skew: 500)
         let link = engine.link(secret: secret)
         _ = await link.call("/status")
         engine.restart(secret: secret, skew: 40)
         let stale = await link.call("/status")
-        XCTAssertEqual(stale, .refused)
+        #expect(stale == .refused)
         let again = await link.call("/status")
-        XCTAssertEqual(again, .answered(status: 200, body: Data()))
+        #expect(again == .answered(status: 200, body: Data()))
     }
 
-    func testWrongCodeAndNoEngineAreToldApart() async {
+    @Test func testWrongCodeAndNoEngineAreToldApart() async {
         let engine = Engine(secret: secret, skew: 0)
         let stranger = await engine.link(secret: "a-guess").call("/run")
-        XCTAssertEqual(stranger, .refused)
-        XCTAssertEqual(engine.asked, [])
+        #expect(stranger == .refused)
+        #expect(engine.asked == [])
         engine.down = true
         let nobody = await engine.link(secret: secret).call("/status")
-        XCTAssertEqual(nobody, .unreachable)
+        #expect(nobody == .unreachable)
     }
 
-    func testTheTimeIsOnlyToldToSomeoneWithTheSecret() throws {
+    @Test func testTheTimeIsOnlyToldToSomeoneWithTheSecret() throws {
         var gate = Gate(secret: secret)
         let guess = try Channel(secret: "a-guess").seal(request: Data(), path: Wire.timePath)
         let http = HTTPRequest(method: "POST", path: Wire.timePath, headers: [:], body: guess.data)
         let out = gate.answer(http) { _, _ in (200, Data()) }
-        XCTAssertTrue(String(decoding: out, as: UTF8.self).hasPrefix("HTTP/1.1 403"))
+        #expect(String(decoding: out, as: UTF8.self).hasPrefix("HTTP/1.1 403"))
     }
 
-    func testAddressesAsPeopleTypeThem() {
+    @Test func testAddressesAsPeopleTypeThem() {
         let expected = [
             "192.0.2.10": "https://192.0.2.10:8765",
             " my-mac/ ": "https://my-mac:8765",
@@ -95,9 +96,9 @@ final class LinkTests: XCTestCase {
             "http://192.0.2.10": "https://192.0.2.10:8765",
             "https://192.0.2.10": "https://192.0.2.10:8765",
         ]
-        for (typed, url) in expected { XCTAssertEqual(EngineAddress.url(typed)?.absoluteString, url, typed) }
+        for (typed, url) in expected { #expect(EngineAddress.url(typed)?.absoluteString == url, "\(typed)") }
         for bad in ["", "   ", "ftp://my-mac", "my mac", "http://", "my-mac/path"] {
-            XCTAssertNil(EngineAddress.url(bad), bad)
+            #expect(EngineAddress.url(bad) == nil, "\(bad)")
         }
     }
 }

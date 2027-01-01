@@ -21,17 +21,14 @@ struct AskAutoIntent: AppIntent {
         guard !model.user.isEmpty else { return .result(dialog: "Sign in to auto-chat first.") }
         guard !model.apiKey.isEmpty else { return .result(dialog: "Add your API key in auto-chat first.") }
         guard await model.refresh(quietly: true) else {
-            let why: IntentDialog = model.onMac ? "I can't reach your Mac. Check that Tailscale is on."
-                                                : "Open auto-chat and start the engine first."
-            return .result(dialog: why)
+            return .result(dialog: "I can't reach your Mac. Check that Tailscale is on and the engine is running.")
         }
         guard await model.run(request) else {
-            let why: IntentDialog = model.onMac ? "Your Mac didn't confirm it. Check auto-chat before asking again."
-                                                : "I'm still busy with the last request."
-            return .result(dialog: why)
+            return .result(dialog: "Your Mac didn't confirm it. Check auto-chat before asking again.")
         }
-        // The engine on this phone takes over the screen, so get out of its way at once.
-        guard model.onMac else { return .result(dialog: "On it.") }
+        // An engine that works this screen needs Siri out of its way at once. With no iPhone
+        // to work, Siri waits and says why.
+        guard !model.operatesThisScreen || model.macHasIPhone == false else { return .result(dialog: "On it.") }
         let said = await model.outcome(until: deadline)
         return .result(dialog: IntentDialog(stringLiteral: said))
     }

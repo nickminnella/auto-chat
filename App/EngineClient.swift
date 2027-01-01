@@ -5,7 +5,7 @@ import Foundation
 struct EngineClient {
     let link: EngineLink
 
-    static let phone = EngineClient(link: EngineLink(url: Wire.local, secret: Secret.value, remote: false))
+    static let local = EngineClient(link: EngineLink(url: Wire.local, secret: Secret.value, remote: false))
 
     /// Nil until the address can be read. With no code, the Mac is taken to be
     /// the one this app was built on, which has the same secret.
